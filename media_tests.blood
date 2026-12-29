@@ -1,0 +1,60 @@
+namespace hemlog
+
+test "media preserves prose and columnizes image paragraphs" {
+    provide { std.sys.Host } {
+        let body = md.to_html("![A](a.png)\n![B](b.jpg)\n\n![C](c.jpg) text\n\nhttps://youtu.be/watch\n\nhttps://x.com/u/status/123")
+        let out = media_html(Config {}, body)
+        assert out.contains("<div class=\"columns\"><div class=\"column\"><img src=\"a.png\" alt=\"A\"></div><div class=\"column\"><img src=\"b.jpg\" alt=\"B\"></div></div><p>")
+        assert out.contains("<p><img src=\"c.jpg\" alt=\"C\"> text</p>")
+        assert out.contains("\t<iframe class=\"has-ratio\"")
+        assert out.contains("youtube-nocookie.com/embed/watch")
+        assert out.contains("https://twitter.com/u/status/123")
+        let rtl = media_html(Config {}, "<p dir=\"auto\">https://<a href=\"/YouTube\">YouTube</a>.com/</p>\n<p dir=\"auto\"><img src=\"one\"><img src=\"two\"></p>")
+        assert rtl.contains("<div class=\"columns\">")
+    }
+}
+
+test "photo shortcodes generate the linked page and thumbnail once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Config { source: dir.path() }
+        std.sys.Fs.make_dir_all(dir.join("album/sub")?)?
+        let data = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABAQMAAADO7O3JAAAAA1BMVEX/AAAZ4gk3AAAACklEQVQI12NgAAAAAgAB4iG8MwAAAABJRU5ErkJggg==", .Standard)?
+        std.sys.Fs.write(dir.join("album/sub/A B.PNG")?, data)?
+        let cards = photo_block(c, "photos", "album")
+        assert cards.contains("A B\n")
+        let grid = photo_block(c, "photos-grid", "album")
+        assert grid.contains("/&#43;/photos/photo/album/sub/A%20B.PNG")
+        assert photo_block(c, "photos-grid", "../album").trim() == ""
+        let garden = Map.new<str, Page>()
+        let sc = Shortcodes {}
+        let _ = expand_blocks(mut sc,c,"````photos-grid extra\nalbum\n````\n/photos album",garden)?
+        assert sc.albums == ["album"]
+        garden.insert("album", Page { albums:move sc.albums })
+        let files = Map.new<str,str>()
+        let binary = Map.new<str,Vec<u8>>()
+        media_files(c, garden, mut files, mut binary)?
+        assert files.len() == 1
+        assert files.get("+/photos/photo/album/sub/A B.PNG/index.html")?.contains("/album/sub/A%20B.PNG")
+        let thumb = binary.get("+/photos/thumbnail/album/sub/A B.PNG")?
+        assert thumb.len() > 24
+        assert thumb.slice(16, 24) == [0,0,2,188,0,0,1,94]
+    }
+}
+
+test "cached link previews resolve root-relative images and escape metadata" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Config { source: dir.path() }
+        std.sys.Fs.make_dir_all(dir.join(".cache")?)?
+        let link = "https://example.org/page"
+        let key = std.enc.hex_str(std.crypto.sha256(link))
+        std.sys.write_text(dir.join(".cache/$key.json")?, "{\"URL\":\"$link\",\"Title\":\"A < B\",\"Image\":\"/cover.png\",\"Description\":\"C++\"}")?
+        let out = media_html(c, "<p dir=\"auto\">$link</p>")
+        assert out.contains("https://example.org/cover.png")
+        assert out.contains("A &lt; B")
+        assert out.contains("C&#43;&#43;")
+    }
+}

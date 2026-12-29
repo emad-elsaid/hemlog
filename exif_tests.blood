@@ -1,0 +1,33 @@
+namespace hemlog
+
+test "JPEG skips other segments and reads both TIFF byte orders" {
+    for tiff in [
+        "49492a000800000002000f010200040000004142430069870400010000002600000000000000030027880300010000008002000003900200140000005000000001920a00010000006400000000000000323032363a30333a30342031323a33343a353600fbffffff02000000",
+        "4d4d002a000000080002010f000200000004414243008769000400000001000000260000000000038827000300000001028000009003000200000014000000509201000a000000010000006400000000323032363a30333a30342031323a33343a353600fffffffb00000002"
+    ] {
+        let jpeg = std.enc.hex_decode_vec("ffd8ffe00004abcdffe10006786d7000ffffe10074457869660000${tiff}ffd9")?
+        let tags = jpeg_exif(jpeg) ?? fail NotFound {}
+        assert tags.get("Make")? == "ABC"
+        assert tags.get("ISOSpeedRatings")? == "640"
+        assert tags.get("DateTimeOriginal")? == "2026:03:04 12:34:56"
+        assert tags.get("ShutterSpeedValue")? == "-5/2"
+        for n in 0..jpeg.len()-2 {
+            assert jpeg_exif(jpeg[0..n]).is_none()
+        }
+    }
+}
+
+test "JPEG stops at scan data and rejects offsets outside APP1" {
+    let scan = std.enc.hex_decode_vec("ffd8ffdaffe10001")?
+    let tags = jpeg_exif(scan) ?? fail NotFound {}
+    assert tags.is_empty()
+    for tiff in [
+        "49492a00ffffffff",
+        "49492a0008000000ffff",
+        "49492a000800000001000f010200ffffffff08000000",
+        "49492a000800000001000a9205000100000016000000"
+    ] {
+        let jpeg = std.enc.hex_decode_vec("ffd8ffe1001e457869660000${tiff}0000000000000000ffd9")?
+        assert jpeg_exif(jpeg).is_none()
+    }
+}

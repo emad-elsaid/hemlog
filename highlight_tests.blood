@@ -1,0 +1,30 @@
+namespace hemlog
+
+test "highlight preserves surrounding HTML and plain code quoting" {
+    let body = md.to_html("```\n'one' & \"two\"\n```\n\n```conf\nx = 1\n```")
+    let got = highlight(Config {}, "<code>x</code>$body<footer>✓</footer>")
+    assert got == "<code>x</code><pre><code>'one' &amp; &quot;two&quot;\n</code></pre>\n<pre><code class=\"language-conf\">x = 1\n</code></pre>\n<footer>✓</footer>"
+}
+
+test "latte shell output includes the newline in the numbered line" {
+    let c = Config {}
+    c.flags.insert("codestyle", "catppuccin-latte")
+    let body = md.to_html("```sh\necho \"<héllo>\"\n```")
+    let got = highlight(c, "before$body<b>after</b>")
+    let expected = "before<pre style=\"color:#4c4f69;background-color:#eff1f5;-webkit-text-size-adjust:none;\"><code>"
+    expected.push("<span style=\"display:flex;\"><span style=\"white-space:pre;-webkit-user-select:none;user-select:none;margin-right:0.4em;padding:0 0.4em 0 0.4em;color:#8c8fa1\">1</span><span>")
+    expected.push("<span style=\"color:#04a5e5\">echo</span> <span style=\"color:#40a02b\">&#34;&lt;héllo&gt;&#34;</span>\n</span></span></code></pre><b>after</b>")
+    assert got == expected
+}
+
+test "line numbers pad to the last line and lexer state resets between fences" {
+    let c = Config {}
+    c.flags.insert("codestyle", "catppuccin-latte")
+    let lines = std.text.repeat("\n", 9)
+    let body = md.to_html("```go\nfunc main() {${lines}}\n```\n\n```ruby\nclass Example\nend\n```")
+    let got = highlight(c, body)
+    assert got.contains("\"> 1</span><span><span style=\"color:#d20f39\">func</span> <span style=\"color:#1e66f5\">main</span>")
+    assert got.contains("\">10</span><span>}\n</span></span></code></pre><pre")
+    assert got.contains("\">1</span><span><span style=\"color:#8839ef\">class</span> <span style=\"color:#df8e1d\">Example</span>")
+    assert highlight(Config {}, body).contains("background-color:#282a36")
+}

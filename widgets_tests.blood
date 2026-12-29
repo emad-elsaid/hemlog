@@ -1,0 +1,56 @@
+namespace hemlog
+
+test "toc takes only top level titles without nested link markup" {
+    let page = Page { body: """
+        <h1 id="one" dir="auto"><a href="/one">One</a> <a class="show-on-parent-hover is-hidden has-text-grey" href="#one">¶</a></h1>
+        <h2 id="sub" dir="auto">Sub</h2>
+        <h1 id="two" dir="auto">&#x2705; <em>Two</em></h1>
+        """ }
+    let menu = before_widgets(Config {}, "note", page)
+    assert menu.starts_with("\n\n\n<style>")
+    assert menu.contains("\n      \n<li>\n  <a href=\"#one\">One</a>\n  \n</li>\n\n      \n      \n<li>\n  <a href=\"#two\"> Two</a>\n  \n</li>\n\n      \n    </ul>")
+    assert menu.ends_with("</aside>\n\n")
+    assert before_widgets(Config { disabled: ["toc"] }, "note", page) == ""
+    assert before_widgets(Config { before: "PRE" }, "note", page) == "${menu}PRE"
+}
+
+test "backlinks and case insensitive tags surround the custom footer" {
+    let c = Config { after: "CUSTOM" }
+    let garden = Map.new<str, Page>()
+    let page = Page { tags: ["Blue"], links: ["here"] }
+    garden.insert("here", page.clone())
+    garden.insert("z", Page { links: ["here"] })
+    let other = Page { tags: ["BLUE", "blue"], links: ["here"], image: "pic.png", raw: "---\ntitle: A & B\n---\n\n![](pic.png)" }
+    other.props.insert("title", "A & B")
+    garden.insert("notes/a b", move other)
+    let out = after_widgets(c, "here", page, garden)
+    assert out.starts_with("\n<h1> Backlinks </h1>\n")
+    assert out.contains("</aside>\n\n\nCUSTOM\n<h1> See Also </h1>\n")
+    assert out.find("/notes/a%20b")? < out.find("/z")?
+    assert std.text.count(out, "A &amp; B") == 2
+    assert out.contains("src=\"/notes/pic.png\"")
+    assert !widget_banner(Page { raw: "text ![](pic.png)", image: "pic.png" })
+    assert !out.contains("href=\"/here\"")
+    assert after_widgets(c, c.index, page, garden) == "CUSTOM"
+    assert after_widgets(c, "here", page, Map.new()) == "\nCUSTOM\n"
+}
+
+test "sql threshold counts data rows per table and comment integrations need configuration" {
+    let c = Config {}
+    c.flags.insert("sql-table.threshold", "2")
+    c.flags.insert("giscus-repo", "org/name")
+    let table = "<table><thead><tr><th>x</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table>"
+    let page = Page { body: "$table$table" }
+    assert after_widgets(c, c.index, page, Map.new()) == ""
+    c.flags.insert("sql-table.threshold", "1")
+    c.flags.insert("disqus", "test.disqus.com")
+    c.flags.insert("giscus-repo-id", "id")
+    c.flags.insert("giscus-category", "Q&A")
+    c.flags.insert("giscus-category-id", "cat")
+    let out = after_widgets(c, c.index, page, Map.new())
+    assert out.contains("<script>const sqlTableThreshold = 1</script>")
+    assert out.contains("https://test.disqus.com/embed.js")
+    assert out.contains("data-category=\"Q&amp;A\"")
+    assert out.contains("data-mapping=\"pathname\"")
+    assert after_widgets(Config { disabled: ["all"] }, "note", page, Map.new()) == ""
+}

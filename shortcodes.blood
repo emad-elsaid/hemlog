@@ -1,0 +1,423 @@
+namespace hemlog
+
+priv fn block_field(doc: yaml.Doc, key: str) -> str {
+    let root = doc.root_id() ?? return ""
+    let id = doc.get(root, key) ?? return ""
+    doc.as_str(id) ?? ""
+}
+
+priv fn block_url(value: str) -> str {
+    html.escape_attr(html.escape_url(value))
+}
+
+priv fn block_text(value: str) -> str {
+    html.escape_text(value).replace("'", "&#39;").replace("\"", "&#34;").replace("+", "&#43;")
+}
+
+priv fn block_path(title: str) -> str {
+    let path = block_url("/$title")
+    let out = ""
+    let start: u64 = 0
+    while start < path.len() {
+        let at = path.find_from("%", start) ?? break
+        if at + 3 > path.len() { break }
+        out.push(path[start..at])
+        out.push(std.text.ascii_lower_str(path[at..at+3].clone()))
+        start = at + 3
+    }
+    out.push(path[start..path.len()])
+    out.replace("+", "&#43;")
+}
+
+priv fn yaml_block(kind: str, body: str) -> str {
+    let doc = yaml.parse(body) catch { yaml.Error { line, msg, .. } => return "yaml: line $line: ${html.escape_text(msg)}" }
+    if doc.root_id() is .Some(root) {
+        if doc.kind(root) != .Map { return "yaml: expected a mapping" }
+    }
+    let title = block_field(doc, "title")
+    let label = block_text(title)
+    let image = block_url(block_field(doc, "image"))
+    if kind == "hero" {
+        let classes = "hero mb-5"
+        for field in ["size", "style"] {
+            let value = block_field(doc, field)
+            if value != "" { classes.push(" is-${html.escape_attr(value)}") }
+        }
+        let img = if image == "" { "" } else { "<img src=\"$image\">" }
+        return """
+            <section class="$classes"><div class="hero-body has-text-centered">$img
+            <p class="title mb-4">$label</p><p class="subtitle">${html.escape_text(block_field(doc, "subtitle"))}</p>
+            </div></section>
+            """
+    }
+    if kind == "book" {
+        let meta = ""
+        if title != "" {
+            meta.push("\n  <div class=\"meta\">\n    <div class=\"title\">$label</div>\n    ")
+            let author = block_field(doc, "author")
+            if author != "" { meta.push("<div class=\"author\">${block_text(author)}</div>") }
+            meta.push("\n  </div>")
+        }
+        let book = """
+            <div class="book">
+              <div class="cover">
+                <img alt="$label" src="$image"/>
+              </div>
+              <a class="effect" href="${block_path(title)}"></a>$meta
+            </div>
+            """
+        return "$book\n"
+    }
+    let name = block_field(doc, "name")
+    let href = block_url(block_field(doc, "website"))
+    let byline = ""
+    if kind == "github-user" {
+        href = "https://github.com/"
+        std.url.encode_component(mut href, name)
+        image = "$href.png"
+    } else {
+        byline = "<p class=\"subtitle is-6\"><small>${html.escape_text(block_field(doc, "byline"))}</small></p>"
+    }
+    """
+    <div class="is-inline-block pb-4" style="width:33%;"><div class="media">
+    <div class="media-left"><figure class="image is-32x32">
+    <img alt="${html.escape_attr(name)}" src="$image" class="is-rounded" /></figure></div>
+    <div class="media-content"><p class="title is-6"><a href="$href">${html.escape_text(name)}</a></p>$byline</div>
+    </div></div>
+    """
+}
+
+priv fn block_banner(raw: str) -> str {
+    let text = std.text.trim_start_view(raw)
+    if !text.starts_with("![") { return "" }
+    let start = text.find("](") ?? return ""
+    let end = text.find_from(")", start+2) ?? return ""
+    let src = text[start+2..end].clone().trim()
+    if src == "" || src == "#" { return "" }
+    if src.starts_with("/") || src.starts_with("http") { return block_url(src) }
+    block_url("/$src")
+}
+
+priv fn tagged_block(c: Config, grid: bool, body: str, garden: Map<str, Page>) -> str {
+    let tag = std.text.lower(std.text.trim_matches(body.trim(), "#").trim())
+    let names: Vec<str> = []
+    for key in garden.keys_view() {
+        if key == c.index { continue }
+        let .Some(page) = garden.get_view(key) else { continue }
+        for value in page.tags {
+            if std.text.lower(value) == tag {
+                names.push(key.clone())
+                break
+            }
+        }
+    }
+    names.sort_by({ a, b =>
+        let x = if garden.get_view(a) is .Some(p) { p.modified } else { 0 }
+        let y = if garden.get_view(b) is .Some(p) { p.modified } else { 0 }
+        if x > y { .Less } else if x < y { .Greater } else { std.text.cmp(a, b) }
+    })
+    let out = if grid { "<aside class=\"grid is-col-min-10\" dir=\"auto\">" } else { "<aside class=\"menu\" dir=\"auto\">\n  <div class=\"menu-list\" dir=\"auto\">" }
+    for name in names {
+        let .Some(page) = garden.get_view(name) else { continue }
+        let label = if page.title == "" { block_text(name) } else { block_text(page.title) }
+        let href = block_path(name)
+        let image = block_banner(page.raw)
+        let date = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: page.modified }), "%A %e %B %Y").replace("  ", " ")
+        let emoji = block_text(page.emoji)
+        if grid {
+            out.push("<div class=\"cell\" dir=\"auto\">\n\n    <a href=\"$href\" dir=\"auto\">\n      \n      ")
+            if image == "" {
+                out.push("<div class=\"notification mb-3\" style=\"border-radius: 0.5em; object-fit: cover; object-position: 0 50%; height: 8em; width: 100%;\"></div>")
+            } else {
+                out.push("<img src=\"$image\" loading=\"lazy\" class=\"mb-3 is-block\" style=\"border-radius: 0.5em; object-fit: cover; object-position: 0 50%; height: 8em; width: 100%;\"/>")
+            }
+            out.push("\n      ")
+        } else {
+            out.push("<a href=\"$href\" dir=\"auto\" class=\"is-clearfix\">\n\n      ")
+            if image != "" {
+                out.push("\n      <img src=\"$image\" loading=\"lazy\" class=\"mr-3 is-pulled-left\" style=\"display: block; border-radius: 0.5em; object-fit: cover; object-position: 0 50%; max-height: 3em; width: 6em;\"/>\n      ")
+            }
+        }
+        out.push("\n\n      <span class=\"is-block\">\n        $emoji\n        \n        \n          $label\n        \n      </span>\n      <time class=\"has-text-grey is-size-7\" dir=\"auto\">$date</time>\n    </a>")
+        if grid { out.push("\n\n  </div>") }
+    }
+    if !grid { out.push("</div>\n") }
+    out.push("</aside>\n\n")
+    move out
+}
+
+priv fn issue_list(query: str, json: str) -> str fails { std.json.Bad } {
+    let items = std.json.Cursor.new(json).field("items")?
+    let out = ""
+    while items.next_elem()? is .Some(item) {
+        let avatar = block_url(item.field("user")?.str_or("avatar_url", "")?)
+        let link = block_url(item.field("html_url")?.as_str()?)
+        let title = html.escape_text(item.field("title")?.as_str()?)
+        out.push("""
+            <li><span class="icon-text"><figure class="icon image is-24x24 my-0 mx-2">
+            <img src="$avatar" class="is-rounded"></figure><a href="$link">$title</a></span></li>
+            """)
+    }
+    if out == "" { "No results for query: ${html.escape_text(query)}" } else { "<ul>$out</ul>" }
+}
+
+priv fn github_issues(query: str) -> str needs { std.sys.Process, std.sys.Env } {
+    for key in ["GITHUB_TOKEN", "GITHUB_API_TOKEN"] {
+        if (std.sys.Env.var(key) ?? "") == "" { continue }
+        let endpoint = "https://api.github.com/search/issues?per_page=100&q="
+        std.url.encode_component(mut endpoint, query)
+        let cmd = std.sys.command("curl")
+        cmd.args = ["-q", "-fsS", "--max-time", "15", "--variable", "%$key", "--expand-header", "Authorization: Bearer {{$key}}", endpoint]
+        let result = std.sys.Process.run(cmd) ?? return "GitHub issue search failed"
+        return issue_list(query, result.stdout) ?? "Invalid GitHub response"
+    }
+    "Github token env variable not found in any of: GITHUB_TOKEN, GITHUB_API_TOKEN"
+}
+
+priv fn livecode(info: str, body: str, id: u64) -> str {
+    let lang = ""
+    let attrs = ""
+    for part in std.text.split_whitespace(info) {
+        if part == "livecodes" { continue }
+        if (try std.text.split_once(part, "=")) is .Ok(pair) {
+            let valid = pair.before != "" && pair.before != "lang"
+            for i in 0..pair.before.len() {
+                let ch = pair.before.byte(i)
+                if !std.text.is_ascii_alnum(ch) && ch != '-' && ch != '_' { valid = false }
+            }
+            if valid { attrs.push(" data-${pair.before}=\"${html.escape_attr(pair.after)}\"") }
+        } else if lang == "" { lang = html.escape_attr(part) }
+    }
+    """
+    <div class="livecodes-playground" data-lang="$lang" id="livecodes-$id"$attrs>
+    <pre style="display:none;"><code>${html.escape_text(body)}</code></pre>
+    <div class="livecodes-loading">Loading playground...</div></div>
+    """
+}
+
+priv struct Shortcodes {
+    albums: Vec<str> = []
+    symbols: Map<str, Vec<str>> = Map.new()
+    lookup: Map<u8, Vec<Mention>> = Map.new()
+    embeds: Vec<str> = []
+    expansions: u64 = 0
+    playgrounds: u64 = 0
+    diagrams: bool = false
+    math: bool = false
+}
+
+priv fn Shortcodes.scripts(sc: Shortcodes) -> str {
+    let out = ""
+    if sc.math {
+        out.push("<script type=\"text/javascript\" src=\"/js/tex-chtml-full.js\" async></script>")
+    }
+    if sc.diagrams {
+        out.push("""
+            <script type="module">
+            import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@9/dist/mermaid.esm.min.mjs';
+            mermaid.initialize({startOnLoad:true,securityLevel:'strict',theme:'neutral'});
+            </script>
+            """)
+    }
+    if sc.playgrounds > 0 {
+        out.push("""
+            <script src="/js/livecodes.umd.js"></script>
+            <script>
+            for(const el of document.querySelectorAll('.livecodes-playground')){
+              const {lang,height,theme,editor,console:status}=el.dataset;
+              const name=lang.toLowerCase();
+              const type='html markdown md pug haml asciidoc astro mdx mjml bbcode'.split(' ').includes(name)?'markup':
+                'css scss sass less stylus postcss tailwindcss unocss windicss'.split(' ').includes(name)?'style':'script';
+              const config={mode:'full',activeEditor:type,languages:[lang],[type]:{language:lang,content:el.querySelector('code').textContent}};
+              if(height)el.style.height=height;
+              if(theme)config.theme=theme;
+              if(editor)config.editor=editor;
+              if(status)config.tools={active:'console',status:['open','full'].includes(status)?status:'closed'};
+              el.replaceChildren();
+              livecodes.createPlayground(el,{config});
+            }
+            </script>
+            """)
+    }
+    move out
+}
+
+priv fn shortcode_enabled(c: Config, kind: str) -> bool {
+    if !c.enabled("shortcode") { return false }
+    match kind {
+        "info" | "success" | "warning" | "alert" => true
+        "hero" | "person" | "github-user" | "book" => c.enabled("blocks")
+        "hashtag-pages" | "hashtag-pages-grid" => c.enabled("hashtags")
+        "photos" | "photos-grid" => c.enabled("photos")
+        "github-search-issues" => c.enabled("github")
+        "embed" | "mermaid" => c.enabled(kind)
+        _ => false
+    }
+}
+
+priv fn Shortcodes.inner(mut sc: Shortcodes, c: Config, body: str, garden: Map<str, Page>, depth: u64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    if depth >= 24 { return md.to_html(body) }
+    let source = sc.render(c, body, garden, depth + 1)?
+    if sc.lookup.len() == 0 { sc.lookup = link_index(garden) }
+    if sc.symbols.len() == 0 && c.bundle != "" {
+        let json = std.sys.Fs.read_text("${c.bundle}/emoji.json") ?? "{}"
+        sc.symbols = std.json.decode<Map<str, Vec<str>>>(json) ?? Map.new()
+    }
+    let page = Page {}
+    article(c, source, sc.lookup, sc.symbols, mut page)
+}
+
+priv fn Shortcodes.block(mut sc: Shortcodes, c: Config, kind: str, body: str, garden: Map<str, Page>, depth: u64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    match kind {
+        "info" | "success" | "warning" | "alert" => {
+            let style = if kind == "alert" { "danger" } else { kind.clone() }
+            let content = sc.inner(c, body, garden, depth)?
+            "<article class=\"message is-$style\"><div class=\"message-body\">$content</div></article>"
+        }
+        "embed" => {
+            let name = body.trim()
+            let .Some(page) = garden.get_view(name) else { return "Page: ${html.escape_text(name)} doesn't exist" }
+            if sc.embeds.contains(name) || sc.expansions >= 256 { return "Cannot embed: ${html.escape_text(name)}" }
+            sc.expansions += 1
+            sc.embeds.push(move name)
+            let content = sc.inner(c, page.raw, garden, depth)?
+            let _ = sc.embeds.pop() ?? ""
+            move content
+        }
+        "mermaid" => {
+            sc.diagrams = true
+            "<pre class=\"mermaid\" style=\"background: transparent;text-align:center;\">${html.escape_text(body)}</pre>"
+        }
+        "hashtag-pages" | "hashtag-pages-grid" => {
+            tagged_block(c, kind == "hashtag-pages-grid", body, garden)
+        }
+        "photos" | "photos-grid" => {
+            remember(mut sc.albums,body.trim())
+            photo_block(c, kind, body)
+        }
+        "github-search-issues" => github_issues(body.trim())
+        _ => yaml_block(kind, body)
+    }
+}
+
+priv fn delimiter_end(s: str, start: u64) -> u64 {
+    let i = start + 1
+    while i < s.len() && s.byte(i) == s.byte(start) { i += 1 }
+    i
+}
+
+priv fn Shortcodes.markdown(mut sc: Shortcodes, source: str, mathjax: bool) -> str {
+    if !mathjax || !source.contains(r"$") { return source.clone() }
+    let text = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < source.len() {
+        let ch = source.byte(i)
+        if ch == '\\' && i + 1 < source.len() { i += 2; continue }
+        if ch != '$' && ch != '`' && ch != '~' { i += 1; continue }
+        let begin = i
+        i = delimiter_end(source, i)
+        if ch == '~' && i - begin < 3 { continue }
+        let delim = source[begin..i].clone()
+        let end = source.find_from(delim, i) ?? {
+            if ch != '$' && delim.len() >= 3 { break }
+            continue
+        }
+        if ch == '$' {
+            let formula = source[i..end].clone()
+            if formula.contains("\n\n") { continue }
+            text.push(source[start..begin])
+            text.push("<hemlog-inline><span>\\(${html.escape_text(formula.trim().replace("\n", " "))}\\)</span></hemlog-inline>")
+            sc.math = true
+            start = end + delim.len()
+        }
+        i = end + delim.len()
+    }
+    text.push(source[start..source.len()])
+    move text
+}
+
+priv fn Shortcodes.render(mut sc: Shortcodes, c: Config, source: str, garden: Map<str, Page>, depth: u64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let mathjax = c.enabled("mathjax")
+    let lines = source.replace("<hemlog-block>", "&lt;hemlog-block&gt;").replace("</hemlog-block>", "&lt;/hemlog-block&gt;").lines()
+    let plain = ""
+    let out = ""
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        i += 1
+        let trimmed = line.trim()
+        let indented = line.starts_with("    ") || line.starts_with("\t")
+        if line.starts_with("/") {
+            let end = line.find(" ") ?? line.len()
+            let kind = line[1..end].clone()
+            if shortcode_enabled(c, kind) {
+                out.push(sc.markdown(plain, mathjax))
+                plain = ""
+                out.push("<hemlog-block>")
+                out.push(sc.block(c, kind, line[end..line.len()].clone().trim(), garden, depth)?)
+                out.push("</hemlog-block>\n")
+                continue
+            }
+        }
+        let display = mathjax && trimmed.starts_with(r"$$")
+        if indented || (!display && !trimmed.starts_with("```") && !trimmed.starts_with("~~~")) {
+            plain.push(line)
+            if i < lines.len() || source.ends_with("\n") { plain.push("\n") }
+            continue
+        }
+        let end = delimiter_end(trimmed, 0)
+        let fence = trimmed[0..end].clone()
+        let info = trimmed[end..trimmed.len()].clone().trim()
+        let kind = std.text.split_whitespace(info).get_cloned(0) ?? ""
+        let live = !display && c.enabled("livecodes") && info.contains("livecodes")
+        let body = ""
+        let first = i - 1
+        if display && info.ends_with(fence) {
+            body = info[0..info.len()-end].clone().trim()
+        } else {
+            if display && info != "" { body.push("$info\n") }
+            while i < lines.len() {
+                let part = lines[i]
+                i += 1
+                let close = part.trim()
+                if close.starts_with(fence) && delimiter_end(close, 0) == close.len() && !part.starts_with("    ") && !part.starts_with("\t") { break }
+                body.push("$part\n")
+            }
+        }
+        if !display && !live && !shortcode_enabled(c, kind) {
+            for j in first..i {
+                plain.push(lines[j])
+                if j+1 < lines.len() || source.ends_with("\n") { plain.push("\n") }
+            }
+            continue
+        }
+        out.push(sc.markdown(plain, mathjax))
+        plain = ""
+        out.push("<hemlog-block>")
+        if live {
+            sc.playgrounds += 1
+            out.push(livecode(info, body, sc.playgrounds))
+        } else if display {
+            sc.math = true
+            out.push("<p>\\[${html.escape_text(body)}\\]</p>\n")
+        } else {
+            out.push(sc.block(c, kind, body, garden, depth)?)
+        }
+        out.push("</hemlog-block>\n")
+    }
+    out.push(sc.markdown(plain, mathjax))
+    move out
+}
+
+priv fn shortcodes(c: Config, source: str, garden: Map<str, Page>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let sc = Shortcodes {}
+    expand_blocks(mut sc,c,source,garden)?
+}
+
+priv fn expand_blocks(mut sc: Shortcodes, c: Config, source: str, garden: Map<str, Page>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let out = sc.render(c, source, garden, 0)?
+    let scripts = sc.scripts()
+    if scripts != "" { out.push("<hemlog-block>$scripts</hemlog-block>\n") }
+    move out
+}

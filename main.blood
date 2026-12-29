@@ -1,0 +1,140 @@
+namespace hemlog
+
+pub struct Config {
+    source: str = "."
+    build: str = ""
+    index: str = "index"
+    missing: str = "404"
+    site: str = "XLOG"
+    bind: str = "127.0.0.1:3000"
+    mode: str = ""
+    domain: str = ""
+    rss: str = ""
+    rss_limit: u64 = 30
+    description: str = ""
+    github: str = ""
+    og: str = ""
+    head: str = ""
+    before: str = ""
+    after: str = ""
+    theme: str = ""
+    stars: Vec<str> = []
+    readonly: bool = false
+    completion: str = ""
+    editor: str = ""
+    csrf: str = ""
+    bundle: str = ""
+    flags: Map<str,str> = Map.new()
+    disabled: Vec<str> = []
+}
+
+pub fn Config.enabled(c: Config, name: str) -> bool {
+    !c.disabled.contains("all") && !c.disabled.contains(name)
+}
+
+priv const SWITCHES: str = "readonly html pandoc serve-insecure stats list export-json doctor version h help"
+priv const VALUES: str = "build source bind index notfoundpage sitename theme disabled-extensions completion csrf-cookie editor codestyle custom.head custom.before_view custom.after_view activitypub.domain activitypub.icon activitypub.image activitypub.summary activitypub.username disqus giscus-category giscus-category-id giscus-lang giscus-mapping giscus-repo giscus-repo-id giscus-theme github.url gpg og.domain twitter.username rss.description rss.domain rss.limit sitemap.domain sql-table.threshold"
+
+priv fn options(args: Vec<str>) -> Option<Config> {
+    let c = Config {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if !arg.starts_with("-") { return .None }
+        let end = arg.find("=") ?? arg.len()
+        let key = std.text.trim_matches(arg[0..end].clone(), "-")
+        let boolean = SWITCHES.split(" ").contains(key)
+        if !boolean && !VALUES.split(" ").contains(key) { return .None }
+        i += 1
+        let v = if end < arg.len() { arg[end+1..arg.len()].clone() } else if boolean { "true" } else {
+            let .Some(value) = args.get_cloned(i) else { return .None }
+            i += 1
+            move value
+        }
+        if boolean && v != "true" && v != "false" { return .None }
+        c.flags.insert(key.clone(), v.clone())
+        match key {
+            "stats" | "list" | "export-json" | "doctor" | "version" | "h" | "help" => {
+                if v == "true" { c.mode = "-$key" }
+            }
+            "completion" => {
+                c.mode = "-completion"
+                c.completion = move v
+            }
+            "readonly" => c.readonly = v == "true"
+            "source" => c.source = move v
+            "build" => c.build = move v
+            "index" => c.index = move v
+            "notfoundpage" => c.missing = move v
+            "sitename" => c.site = move v
+            "bind" => c.bind = move v
+            "sitemap.domain" => c.domain = move v
+            "rss.domain" => c.rss = move v
+            "rss.description" => c.description = move v
+            "rss.limit" => c.rss_limit = std.num.parse_u64(v) ?? return .None
+            "github.url" => c.github = move v
+            "og.domain" => c.og = move v
+            "theme" => c.theme = move v
+            "editor" => c.editor = move v
+            "disabled-extensions" => c.disabled = v.split(",")
+            _ => ()
+        }
+    }
+    if c.build != "" { c.readonly = true }
+    .Some(move c)
+}
+
+priv fn scan(root: str, dir: str, mut names: Vec<str>, photos:bool = false) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list("$root/$dir")? {
+        if entry.name.starts_with(".") || entry.hidden { continue }
+        let path = "$dir${entry.name}"
+        if entry.kind == .Dir {
+            scan(root, "$path/", mut names,photos)?
+        } else if entry.kind == .File && photos && photo_type(path) {
+            names.push(move path)
+        } else if entry.kind == .File && !photos && path.ends_with(".md") && entry.name.len() > 3 {
+            names.push(path[0..path.len()-3].clone())
+        }
+    }
+}
+
+priv fn pages(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    scan(root, "", mut names)?
+    names.sort()
+    move names
+}
+
+priv fn custom(c: Config, key: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = c.flags.get(key) ?? ""
+    if path == "" || !c.enabled("custom-widget") { return "" }
+    std.sys.Fs.read_text(if path.starts_with("/") { path.clone() } else { "${c.source}/$path" })?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, http.RouteConflict, std.os.Errno } {
+    provide { std.sys.Host } {
+        let .Some(c) = options(std.os.args()) else {
+            std.sys.Stdio.eprintln("Invalid arguments. Try hemlog -h")
+            return 2
+        }
+        match c.mode {
+            "-h" | "-help" => std.sys.Stdio.write_out("hemlog [-source DIR] [-build DIR | -bind HOST:PORT]\nSwitches: $SWITCHES\nOptions with values: $VALUES\n")?
+            "-version" => std.sys.Stdio.write_out("Hemlog 0.2.0\n")?
+            "-list" => {
+                for name in pages(c.source)? { std.sys.Stdio.write_out("$name\n")? }
+            }
+            "" => {
+                let exe = std.sys.Fs.read_link("/proc/self/exe") ?? "./hemlog"
+                c.bundle = std.sys.Env.var("HEMLOG_HOME") ?? (std.path.parent(exe) ?? ".")
+                c.head = custom(c, "custom.head")?
+                c.before = custom(c, "custom.before_view")?
+                c.after = custom(c, "custom.after_view")?
+                if c.build != "" { return build(c)? }
+                if !c.readonly { c.csrf = std.enc.hex_str(std.sys.Random.bytes(32)?) }
+                return serve(c)?
+            }
+            _ => return report(c)?
+        }
+        0
+    }
+}

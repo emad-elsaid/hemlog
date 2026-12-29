@@ -1,0 +1,56 @@
+namespace hemlog
+
+test "tags group case variants once and exclude home only on individual pages" {
+    let garden = Map.new<str, Page>()
+    garden.insert("Home", Page { tags: ["Été"] })
+    garden.insert("A note", Page { tags: ["Été", "été", "ÉTÉ"] })
+    let files = Map.new<str, str>()
+    indices(Config { index: "Home" }, garden, ["Home", "A note"], mut files)
+    let overview = files.get("+/tags/index.html")?
+    let recent = files.get("+/recent/index.html")?
+    let home = "href=\"/Home\" dir=\"auto\" class=\"is-clearfix\""
+    let note = "href=\"/A%20note\" dir=\"auto\" class=\"is-clearfix\""
+    assert overview.find(note)? < overview.find(home)?
+    assert recent.find(home)? < recent.find(note)?
+    assert overview.contains("href=\"/+/tag/%c3%a9t%c3%a9\"")
+    for tag in ["été", "Été", "ÉTÉ"] {
+        let body = files.get("+/tag/$tag/index.html")?
+        assert !body.contains(home)
+        assert body.split(note).len() == 2
+    }
+}
+
+test "calendar groups leap days by year and links each page once per date" {
+    let garden = Map.new<str, Page>()
+    garden.insert("Z", Page { dates: ["2024-02-29", "2024-02-29"] })
+    garden.insert("A", Page { dates: ["2023-02-28", "2024-02-29"] })
+    let files = Map.new<str, str>()
+    indices(Config {}, garden, ["A", "Z"], mut files)
+    let cal = files.get("+/calendar/index.html")?
+    assert cal.find("<h1>2024</h1>")? < cal.find("<h1>2023</h1>")?
+    assert cal.split("<td>").len() == 85
+    assert cal.split("href=\"/+/date/29-2-2024\"").len() == 2
+    assert cal.split("<span class=\"tag\">29</span>").len() == 2
+    let day = files.get("+/date/29-2-2024/index.html")?
+    assert day.find("href=\"/A\" dir=\"auto\"")? < day.find("href=\"/Z\" dir=\"auto\"")?
+    assert day.split("href=\"/Z\" dir=\"auto\"").len() == 2
+}
+
+test "list cards escape titles and use leading images relative to the note" {
+    let garden = Map.new<str, Page>()
+    let p = Page { raw: "![img](photo.png)", image: "photo.png" }
+    p.props.insert("title", "C++ & \"C\"")
+    garden.insert("folder/C", move p)
+    garden.insert("folder/other", Page { raw: "later ![](photo.png)", image: "photo.png" })
+    let cards = index_pages(garden, ["folder/C", "folder/other"])
+    assert cards.contains("C&#43;&#43; &amp; &#34;C&#34;")
+    assert cards.split("<img src=\"/folder/photo.png\"").len() == 2
+    assert cards.contains("\n          other\n")
+}
+
+test "calendar has an empty state and respects disabled indices" {
+    let files = Map.new<str, str>()
+    indices(Config { disabled: ["hashtags", "recent"] }, Map.new(), [], mut files)
+    assert files.len() == 1
+    assert files.get("+/calendar/index.html")?.contains("There are no posts that contains dates yet...")
+}

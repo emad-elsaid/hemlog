@@ -1,0 +1,223 @@
+namespace hemlog
+
+priv fn index_text(value: str) -> str {
+    html.escape_text(value).replace("&quot;", "&#34;").replace("+", "&#43;")
+}
+
+priv fn index_url(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let escaped = b == '%' && i + 2 < value.len() && std.text.is_ascii_hexdigit(value.byte(i+1)) && std.text.is_ascii_hexdigit(value.byte(i+2))
+        if escaped || std.text.is_ascii_alnum(b) || (b < 128 && "!#$$&*+,/:;=?@[]-._~".contains(value[i..i+1])) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_lower(b.to_u64() / 16))
+            out.push_byte(std.enc.hex_digit_lower(b.to_u64() % 16))
+        }
+    }
+    index_text(out.to_str() ?? "")
+}
+
+priv fn index_banner(name: str, page: Page) -> str {
+    if page.image == "" || page.image == "#" { return "" }
+    let start = if page.raw.starts_with("---\n") && !page.props.is_empty() {
+        (page.raw.find("\n---\n") ?? return "") + 5
+    } else { 0 }
+    if !std.text.trim_start_view(page.raw[start..page.raw.len()]).starts_with("![") { return "" }
+    let src = html.decode_entities(page.image)
+    if !src.starts_with("/") && !src.starts_with("http") {
+        src = std.path.normalize("/${std.path.parent(name) ?? ""}/$src")
+    } else if src.starts_with("http") && src.contains(":") && !src.starts_with("http:") && !src.starts_with("https:") {
+        src = "#ZgotmplZ"
+    }
+    "\n      <img src=\"${index_url(src)}\" loading=\"lazy\" class=\"mr-3 is-pulled-left\" style=\"display: block; border-radius: 0.5em; object-fit: cover; object-position: 0 50%; max-height: 3em; width: 6em;\"/>\n      "
+}
+
+priv fn index_pages(garden: Map<str, Page>, names: Vec<str>, skip: str = "") -> str {
+    let out = "<aside class=\"menu\" dir=\"auto\">\n  <div class=\"menu-list\" dir=\"auto\">"
+    for name in names {
+        if name == skip { continue }
+        let .Some(p) = garden.get_view(name) else { continue }
+        let title = p.props.get("title") ?? (std.path.file_name(name) ?? name.clone())
+        out.push("<a href=\"/${index_url(name)}\" dir=\"auto\" class=\"is-clearfix\">\n\n      ${index_banner(name, p)}\n\n")
+        out.push("      <span class=\"is-block\">\n        ${index_text(p.emoji)}\n        \n        \n          ${index_text(title)}\n        \n      </span>\n")
+        out.push("      <time class=\"has-text-grey is-size-7\" dir=\"auto\">${date_label(p.modified)}</time>\n    </a>")
+    }
+    out.push("</div>\n</aside>\n")
+    move out
+}
+
+priv fn tag_indices(c: Config, garden: Map<str, Page>, names: Vec<str>, mut files: Map<str, str>) {
+    let tags = Map.new<str, Vec<str>>()
+    let spellings = std.Set.new<str>()
+    for name in names {
+        let .Some(p) = garden.get_view(name) else { continue }
+        let seen = std.Set.new<str>()
+        for tag in p.tags {
+            if tag == "" || tag == "." || tag == ".." || tag.contains("/") || tag.contains("\\") { continue }
+            let key = std.text.lower(tag)
+            let _ = spellings.insert(tag.clone())
+            if !seen.insert(key.clone()) { continue }
+            let _ = spellings.insert(key.clone())
+            let group = tags.remove(key) ?? []
+            group.push(name.clone())
+            tags.insert(move key, move group)
+        }
+    }
+    let keys = tags.keys_view().to_vec()
+    keys.sort()
+    let out = "\n\n<div class=\"view content pb-6\" dir=\"auto\">\n\n  "
+    for tag in keys {
+        let .Some(group) = tags.get_view(tag) else { continue }
+        out.push("\n  <h1>\n    <a href=\"/+/tag/${index_url(tag)}\" class=\"is-capitalized\"> ${index_text(tag)} </a>\n  </h1>\n  ")
+        out.push(index_pages(garden, group))
+        out.push("\n  ")
+    }
+    out.push("\n\n</div>\n\n")
+    files.insert("+/tags/index.html", static_list(c, "+/tags", out, garden))
+    for tag in spellings.items_view() {
+        let .Some(group) = tags.get_view(std.text.lower(tag)) else { continue }
+        let body = "\n\n${index_pages(garden, group, c.index)}\n\n"
+        files.insert("+/tag/$tag/index.html", static_list(c, "+/tag/$tag", body, garden))
+    }
+}
+
+priv fn index_date_path(date: std.time.Date) -> str {
+    let day: u8 = date.day
+    let month: u8 = date.month
+    "+/date/$day-$month-${date.year}"
+}
+
+priv fn calendar_day(date: std.time.Date, group: Option<view Vec<str>>, garden: Map<str, Page>) -> str {
+    let day: u8 = date.day
+    let tag = "<span class=\"tag\">$day</span>"
+    let .Some(names) = group else { return "$tag\n        \n\n        " }
+    let out = "<a href=\"/${index_date_path(date)}\">\n          $tag\n        </a>\n        \n\n        "
+    out.push("\n        <aside class=\"menu\" dir=\"auto\">\n          <div class=\"menu-list\" dir=\"auto\">\n\n            ")
+    for name in names {
+        let .Some(p) = garden.get_view(name) else { continue }
+        let title = p.props.get("title") ?? name.clone()
+        out.push("\n            <a href=\"/${index_url(name)}\" dir=\"auto\">\n              <span class=\"page\">\n")
+        out.push("                ${index_text(p.emoji)}\n                \n                 ${index_text(title)} \n              </span>\n            </a>\n            ")
+    }
+    out.push("\n\n          </div>\n        </aside>\n        ")
+    move out
+}
+
+priv fn calendar_month(first: std.time.Date, dates: Map<std.time.Date, Vec<str>>, garden: Map<str, Page>) -> str {
+    let out = """
+
+    <h2>${std.time.month_long(first.month)}</h2>
+    <table class="calendar table is-bordered is-fullwidth is-hoverable">
+      <thead>
+        <tr>
+          <th>Sun</th>
+          <th>Mon</th>
+          <th>Tue</th>
+          <th>Wed</th>
+          <th>Thu</th>
+          <th>Fri</th>
+          <th>Sat</th>
+        </tr>
+      </thead>
+      <tbody>
+    """
+    let week_days: Vec<std.time.Weekday> = [.Sun, .Mon, .Tue, .Wed, .Thu, .Fri, .Sat]
+    let start = std.time.weekday(first)
+    let offset = week_days.find_index({ day => day == start }) ?? 0
+    let count = std.time.days_in_month(first.year, first.month).to_u64()
+    for week in 0..6 {
+        out.push("\n    \n    <tr>\n      ")
+        for weekday in 0..7 {
+            let cell = week * 7 + weekday
+            out.push("\n      <td>\n        ")
+            if cell >= offset && cell < offset + count {
+                let date = std.time.add_days(first, (cell - offset).to_i64())
+                out.push("\n\n        \n        ${calendar_day(date, dates.get_view(date), garden)}\n\n        ")
+            }
+            out.push("\n      </td>\n      ")
+        }
+        out.push("\n    </tr>")
+    }
+    out.push("\n    \n  </tbody>\n</table>\n")
+    move out
+}
+
+priv fn date_indices(c: Config, garden: Map<str, Page>, names: Vec<str>, mut files: Map<str, str>) {
+    let dates = Map.new<std.time.Date, Vec<str>>()
+    let months = std.Set.new<std.time.Date>()
+    for name in names {
+        let .Some(p) = garden.get_view(name) else { continue }
+        let seen = std.Set.new<std.time.Date>()
+        for iso in p.dates {
+            let date = std.time.parse_date(iso) ?? continue
+            if !seen.insert(date) { continue }
+            let _ = months.insert(std.time.date(date.year, date.month, 1) ?? continue)
+            let group = dates.remove(date) ?? []
+            group.push(name.clone())
+            dates.insert(date, move group)
+        }
+    }
+    for date in dates.keys_view() {
+        let .Some(group) = dates.get_view(date) else { continue }
+        let path = index_date_path(date)
+        files.insert("$path/index.html", static_list(c, path, "\n${index_pages(garden, group)}\n", garden))
+    }
+    let out = """
+
+    <style>
+    .calendar{
+        td,th {
+            width: calc(100%/7);
+        }
+        td{
+            height: 8em;
+            overflow: hidden;
+            padding: 0 !important;
+            margin: 0 !important;
+        }
+        a .page{
+            font-size: 0.7em;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            display: -webkit-box;
+            -webkit-line-clamp: 1;
+            line-clamp: 1;
+            -webkit-box-orient: vertical;
+        }
+     }
+    </style>
+    """
+    out.push("\n\n")
+    let ordered = months.items_view().to_vec()
+    ordered.sort_by({ a, b =>
+        if a.year > b.year { .Less } else if a.year < b.year { .Greater }
+        else if a.month < b.month { .Less } else if a.month > b.month { .Greater } else { .Equal }
+    })
+    let year: i32 = -1
+    for first in ordered {
+        if year != first.year {
+            if year != -1 { out.push("\n") }
+            year = first.year
+            out.push("\n<h1>$year</h1>\n")
+        }
+        out.push(calendar_month(first, dates, garden))
+    }
+    if ordered.is_empty() {
+        out.push("\n<div class=\"notification is-info\">\n  There are no posts that contains dates yet...\n</div>")
+    }
+    out.push("\n\n\n")
+    files.insert("+/calendar/index.html", static_list(c, "+/calendar", out, garden))
+}
+
+priv fn indices(c: Config, garden: Map<str, Page>, recent: Vec<str>, mut files: Map<str, str>) {
+    if c.enabled("recent") {
+        files.insert("+/recent/index.html", static_list(c, "+/recent", index_pages(garden, recent), garden))
+    }
+    let names = garden.keys_view().to_vec()
+    names.sort()
+    if c.enabled("hashtags") { tag_indices(c, garden, names, mut files) }
+    if c.enabled("date") { date_indices(c, garden, names, mut files) }
+}

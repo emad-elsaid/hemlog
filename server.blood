@@ -1,0 +1,226 @@
+namespace hemlog
+
+priv fn collect(root: str, dir: str, dest: Option<std.sys.FileId>, mut paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dest.is_some() && std.sys.Fs.lstat("$root/$dir")?.file_id() == dest {
+        paths.push("")
+        return
+    }
+    for entry in std.sys.Fs.list("$root/$dir")? {
+        if entry.name.starts_with(".") || entry.hidden { continue }
+        let path = "$dir/${entry.name}"
+        if entry.kind == .Dir { collect(root, path, dest, mut paths)? }
+        if entry.kind == .File && !path.ends_with(".md") && !path.ends_with(".md.pgp") { paths.push(move path) }
+    }
+}
+
+priv fn assets(root: str, dest: Option<std.sys.FileId>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    for entry in std.sys.Fs.list(root)? {
+        if entry.kind == .Dir && entry.name == "public" { collect(root, "public", dest, mut paths)? }
+    }
+    move paths
+}
+
+priv fn revision(c: Config, names: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hash = std.hash.xxh64(c.head,std.hash.xxh64(c.before,std.hash.xxh64(c.after,0)))
+    let extra = extra_sources(c)?
+    if c.enabled("photos") && c.enabled("shortcode") {
+        let photos:Vec<str> = []
+        scan(c.source,"",mut photos,true)?
+        photos.sort()
+        for path in photos {
+            let stat = std.sys.Fs.lstat("${c.source}/$path")?
+            hash = std.hash.xxh64("$path:${stat.modified.ns}:${stat.len}", hash)
+        }
+    }
+    for key in extra.keys_view() {
+        let ext = extra.get(key) ?? continue
+        let stat = std.sys.Fs.lstat("${c.source}/$key.$ext")?
+        hash = std.hash.xxh64("$key.$ext:${stat.modified.ns}:${stat.len}", hash)
+    }
+    for name in names {
+        let stat = std.sys.Fs.lstat("${c.source}/$name.md")?
+        hash = std.hash.xxh64("$name:${stat.modified.ns}:${stat.len}", hash)
+    }
+    "$hash"
+}
+
+priv fn script() -> str {
+    """
+    const rev=document.currentScript.dataset.rev, csrf=document.querySelector('meta[name=csrf-token]').content;
+    let editing=false;
+    if(rev)setInterval(async()=>{
+      if(editing)return;
+      const r=await(await fetch('/revision',{cache:'no-store'})).text();
+      if(!editing && r!==rev)location.reload();
+    },1500);
+    const edit=document.querySelector('#edit');
+    if(edit)edit.onclick=async()=>{
+      editing=true;
+      const url=edit.dataset.url,r=await fetch(url);
+      if(!r.ok){alert(await r.text());return}
+      const input=document.createElement('textarea'),save=document.createElement('button');
+      input.style='width:100%;height:65vh';input.value=await r.text();save.textContent='Save';
+      document.querySelector('.view').replaceChildren(input,save);
+      save.onclick=async()=>{
+        const result=await fetch(url,{method:'POST',headers:{'X-Hemlog':r.headers.get('X-Hemlog'),'X-CSRF-Token':csrf},body:input.value});
+        if(result.ok)location.reload();else alert(await result.text());
+      };
+    };
+    """
+}
+
+priv fn edit(c: Config, req: http.Request, key: str, names: Vec<str>) -> http.Response needs { std.sys.Fs } fails { std.sys.IoError } {
+    if c.readonly || !names.contains(key) { return http.Response.text(404, "Not found") }
+    let path = "${c.source}/$key.md"
+    let original = std.sys.Fs.read(path)?
+    let version = "${std.hash.xxh64(original, 0)}"
+    if req.method() == .Post {
+        if req.header("X-Hemlog") != .Some(version.clone()) { return http.Response.text(409, "Page changed on disk. Reload before saving.") }
+        let text = req.body_bytes().to_str() ?? return http.Response.text(400, "Invalid UTF-8")
+        std.sys.Fs.write_atomic(path, text)?
+        return http.Response.text(200, "Saved")
+    }
+    let resp = http.Response.bytes(200, move original)
+    resp.content_type = "text/plain; charset=utf-8"
+    resp.headers = "X-Hemlog: $version\r\nCache-Control: no-store\r\n"
+    move resp
+}
+
+priv struct PreviewCache {
+    revision:str = ""
+    files:Map<str,str> = Map.new()
+    media:Map<str,Vec<u8>> = Map.new()
+}
+
+priv fn preview_html(c:Config, body:str, rev:str) -> str {
+    let token = html.escape_attr(c.csrf)
+    let reload = if c.enabled("hotreload") { rev.clone() } else { "" }
+    let head = "<meta name=\"csrf-token\" content=\"$token\"></head>"
+    let search = if c.enabled("search") { "<a class='navbar-item' href='/+/search'>Search</a>" } else { "" }
+    body.replace("</head>",head)
+        .replace("<html ", "<html hx-headers='{\"X-CSRF-Token\":\"$token\"}' ")
+        .replace("<div class=\"navbar-start\">","<div class=\"navbar-start\">$search")
+        .replace("</body>","<script data-rev='$reload' src='/live.js'></script></body>")
+}
+
+priv fn local_asset(root:str, name:str) -> Option<str> needs { std.sys.Fs } {
+    if name.ends_with(".md") || name.ends_with(".pgp") { return .None }
+    let path = root.clone()
+    for part in name.split("/") {
+        if part == "" || part.starts_with(".") || part.contains("\\") || part.contains("\0") { return .None }
+        path.push("/$part")
+        let st = std.sys.Fs.lstat(path) ?? return .None
+        if st.kind != .Dir && st.kind != .File { return .None }
+    }
+    if (std.sys.Fs.lstat(path) ?? return .None).kind != .File { return .None }
+    .Some(move path)
+}
+
+priv fn search_result(c:Config, names:Vec<str>, query:str) -> http.Response needs { std.sys.Fs } {
+    let q = std.text.lower(std.url.query_param(query,"q") ?? "")
+    let body = ""
+    for name in names {
+        if name == "starred" { continue }
+        let text = std.sys.Fs.read_text("${c.source}/$name.md") ?? continue
+        if std.text.lower(name).contains(q) || std.text.lower(text).contains(q) { body.push("<p>${anchor(name,name)}</p>") }
+    }
+    let resp = http.Response.text(200,move body)
+    resp.content_type = "text/html; charset=utf-8"
+    move resp
+}
+
+priv layer Preview(c: Config): http.App needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let cache: std.sync.Shared<std.sync.Mutex<PreviewCache>> = std.sync.Shared.new_mutex<PreviewCache>(PreviewCache {})
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = ""
+        std.url.decode_segment(req.path().to_str() ?? "", mut path) ?? return http.Response.text(400, "Invalid URL")
+        let name = std.text.trim_matches(path, "/")
+        if name == "+/health" { return http.Response.text(200, "OK") }
+        let writing = req.method() != .Get && req.method() != .Head
+        if writing {
+            if c.readonly { return http.Response.text(404,"Not found") }
+            if req.header("Host") != .Some(c.bind.clone()) || req.header("Origin") != .Some("http://${c.bind}") || req.header("X-CSRF-Token") != .Some(c.csrf.clone()) {
+                return http.Response.text(403,"Invalid origin or token")
+            }
+        }
+        let names = pages(c.source) ?? return http.Response.text(500, "Cannot list garden")
+        if name.starts_with("+/edit/") {
+            return edit(c, req, name[7..name.len()], names) ?? http.Response.text(500, "File error")
+        }
+        if !c.readonly && name.starts_with("+/") {
+            let result = action(c,req,name,names) ?? return http.Response.text(500,"File operation failed")
+            if result is .Some(resp) { return move resp }
+        }
+        let format = format_action(c,req,name) ?? return http.Response.text(500,"Format operation failed")
+        if format is .Some(resp) { return move resp }
+        if writing { return http.Response.text(405, "Method not allowed") }
+        if name == "+/search-result" && c.enabled("search") {
+            return search_result(c,names,req.query().to_str() ?? "")
+        }
+        if name == "live.js" {
+            let resp = http.Response.text(200, script())
+            resp.content_type = "text/javascript"
+            return move resp
+        }
+        let asset = local_asset(c.source,name) ?? local_asset("${c.bundle}/static",name).unwrap_or("")
+        if asset != "" && !names.contains(name) {
+            let bytes = std.sys.Fs.read(asset) ?? return http.Response.text(404, "Not found")
+            let resp = http.Response.bytes(200, move bytes)
+            resp.content_type = std.mime.from_path(name) ?? "application/octet-stream"
+            return move resp
+        }
+        let config = c.clone()
+        config.head = custom(c,"custom.head") ?? return http.Response.text(500,"Cannot read head")
+        config.before = custom(c,"custom.before_view") ?? return http.Response.text(500,"Cannot read before widget")
+        config.after = custom(c,"custom.after_view") ?? return http.Response.text(500,"Cannot read after widget")
+        let rev = revision(config, names) ?? return http.Response.text(500, "Cannot read metadata")
+        if name == "revision" { return http.Response.text(200, move rev) }
+        std.sync.Shared.with_mutex(cache, { state =>
+            if state.revision != rev {
+                let binary = Map.new<str,Vec<u8>>()
+                state.files = site(mut config,mut binary) ?? return http.Response.text(500,"Cannot read garden")
+                state.media = move binary
+                state.revision = rev.clone()
+            }
+            if state.media.lookup(name) is .Some(bytes) {
+                let resp = http.Response.bytes(200,move bytes)
+                resp.content_type = std.mime.from_path(name) ?? "image/jpeg"
+                return move resp
+            }
+            let key = if name == "" { "index.html" } else if state.files.contains(name) { name.clone() } else { "$name/index.html" }
+            let resp = if state.files.lookup(key) is .Some(body) {
+                if key.ends_with(".html") {
+                    http.Response.text(200, preview_html(c,body,rev))
+                } else { http.Response.text(200, move body) }
+            } else {
+                http.Response.text(404, state.files.get("404.html") ?? "Not found")
+            }
+            resp.content_type = std.mime.from_path(key) ?? "text/html; charset=utf-8"
+            if key.starts_with("+/activitypub/") { resp.content_type = "application/activity+json" }
+            if key == ".well-known/webfinger" { resp.content_type = "application/jrd+json" }
+            if key == "+/feed.rss" { resp.content_type = "application/rss+xml" }
+            move resp
+        })
+    }
+}
+
+priv fn serve(c: Config) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
+    let parts = c.bind.split(":")
+    if parts.len() != 2 { return 2 }
+    let any = parts[0] == "0.0.0.0" || parts[0] == ""
+    if !any && parts[0] != "127.0.0.1" && parts[0] != "localhost" { return 2 }
+    let port = std.num.parse_u64(parts[1]) ?? return 2
+    if port == 0 || port > 65535 { return 2 }
+    std.sys.Stdio.eprintln("Preview at http://${c.bind}/")
+    provide { Preview(c.clone()) } {
+        if any { http.serve_with(port.to_u16(),http.ServeOptions { addr:http.ANY_ADDR },{ _ => .Continue })? }
+        else { http.serve(port.to_u16())? }
+    }
+    0
+}

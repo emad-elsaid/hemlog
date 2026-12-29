@@ -1,0 +1,405 @@
+namespace hemlog
+
+priv struct Photo {
+    path: str
+    taken: std.time.Timestamp
+    exif: Map<str, str> = Map.new()
+}
+
+priv fn photo_type(path: str) -> bool {
+    match std.text.ascii_lower_str(std.path.extension(path) ?? "") {
+        "jpg" | "jpeg" | "gif" | "png" => true
+        _ => false
+    }
+}
+
+priv fn photo_name(path: str) -> str {
+    std.path.with_extension(std.path.file_name(path) ?? "", "") ?? ""
+}
+
+priv fn media_url(value: str) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '+' { out.push_str("&#43;") }
+        else if b == '&' { out.push_str("&amp;") }
+        else if std.text.is_ascii_alnum(b) || b == '/' || b == '-' || b == '.' || b == '_' || b == '~' || b == '!' || b == '#' || b == '$' || b == '*' || b == ',' || b == ':' || b == ';' || b == '=' || b == '?' || b == '@' || b == '[' || b == ']' || (b == '%' && i+2 < value.len() && std.text.is_ascii_hexdigit(value.byte(i+1)) && std.text.is_ascii_hexdigit(value.byte(i+2))) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte(b.to_u64()/16))
+            out.push_byte(hex.byte(b.to_u64()%16))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn media_text(s: str) -> str {
+    html.escape_text(s).replace("+", "&#43;").replace("'", "&#39;").replace("\"", "&#34;")
+}
+
+priv fn Photo.identify(mut photo: Photo, source: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("magick")
+    cmd.args = ["identify", "-quiet", "-format", "%[EXIF:*]", "./${photo.path}[0]"]
+    cmd.cwd = source.clone()
+    let result = std.sys.Process.run(cmd) ?? return
+    for line in result.stdout.lines() {
+        let pair = std.text.split_once(line, "=") ?? continue
+        let key = std.text.strip_prefix(pair.before, "exif:") ?? continue
+        if key == "PhotographicSensitivity" { key = "ISOSpeedRatings" }
+        photo.exif.insert(move key, pair.after.clone())
+    }
+}
+
+priv fn Photo.metadata(mut photo: Photo, source: str) needs { std.sys.Fs, std.sys.Process } {
+    if jpeg_metadata("$source/${photo.path}") is .Some(tags) { photo.exif = move tags }
+    else { photo.identify(source) }
+    let stamp = photo.exif.get("DateTimeOriginal") ?? photo.exif.get("DateTime") ?? return
+    let parts = std.text.split_once(stamp, " ") ?? return
+    photo.taken = std.time.parse_rfc3339("${parts.before.replace(":", "-")}T${parts.after}Z") ?? photo.taken
+}
+
+priv fn photo_walk(source: str, dir: str, mut photos: Vec<Photo>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.lstat("$source/$dir")?
+    if stat.kind == .Dir {
+        for entry in std.sys.Fs.list("$source/$dir")? {
+            if entry.hidden || entry.name.starts_with(".") { continue }
+            if entry.kind == .Dir || (entry.kind == .File && photo_type(entry.name)) {
+                photo_walk(source, std.path.join(dir, entry.name), mut photos)?
+            }
+        }
+    } else if stat.kind == .File && photo_type(dir) {
+        let photo = Photo { path: dir.clone(), taken: stat.modified }
+        photo.metadata(source)
+        photos.push(move photo)
+    }
+}
+
+priv fn album(source: str, body: str) -> Vec<Photo> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let root = body.trim()
+    if root == "" || root.starts_with("/") || root.contains("\\") || root.contains("\0") { return [] }
+    let dir = ""
+    for part in root.split("/") {
+        if part == "" || part == "." { continue }
+        if part.starts_with(".") { return [] }
+        if dir != "" && std.sys.Fs.lstat("$source/$dir")?.kind != .Dir { return [] }
+        dir = std.path.join(dir, part)
+    }
+    let photos: Vec<Photo> = []
+    photo_walk(source, dir, mut photos)?
+    photos.sort_by({ a, b =>
+        if a.taken.ns > b.taken.ns { .Less } else if a.taken.ns < b.taken.ns { .Greater }
+        else if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal }
+    })
+    move photos
+}
+
+priv fn photo_block(c: Config, kind: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !c.enabled("photos") { return "" }
+    let photos = album(c.source, body) ?? return "failed to access path in ${html.escape_text(body.trim())}"
+    let grid = kind == "photos-grid"
+    let out = if grid { "" } else { "<div style=\"max-width:468px;margin: 0 auto;\">\n  " }
+    for photo in photos {
+        let path = media_url(photo.path)
+        let link = "/&#43;/photos/photo/$path"
+        let thumb = "/&#43;/photos/thumbnail/$path"
+        if grid {
+            out.push("\n<a href=\"$link\" class=\"is-inline-block\" style=\"width:33%\">\n  <img src=\"$thumb\" loading=\"lazy\" style=\"object-fit: cover; object-position: 50% 50%; width: 100%; aspect-ratio: 1/1; \">\n</a>\n")
+        } else {
+            out.push("\n\n  <div class=\"card\">\n    <div class=\"card-image\">\n      <a href=\"$link\">\n        <img src=\"$thumb\" loading=\"lazy\">\n      </a>\n    </div>\n\n    \n    <div class=\"card-content\">\n      ${media_text(photo_name(photo.path))}\n    </div>\n    \n\n  </div>\n  <br>\n\n  ")
+        }
+    }
+    if !grid { out.push("\n</div>") }
+    "$out\n"
+}
+
+priv fn photo_properties(photo: Photo) -> str {
+    if photo.exif.is_empty() { return "" }
+    let d = std.time.utc(photo.taken).date
+    let day: u8 = d.day
+    let date = "${std.time.weekday_long(std.time.weekday(d))} $day ${std.time.month_long(d.month)} ${d.year}"
+    let props = Map.new<str,str>()
+    props.insert("capture time", move date)
+    for (field, label) in [("Make","camera make"), ("Model","camera model"), ("LensMake","lens make"), ("LensModel","lens model"), ("ISOSpeedRatings","ISO"), ("FocalLength","focal Length"), ("ApertureValue","aperture"), ("ShutterSpeedValue","shutter speed")] {
+        let value = photo.exif.get(field) ?? continue
+        if field == "FocalLength" || field == "ApertureValue" || field == "ShutterSpeedValue" {
+            let pair = std.text.split_once(value, "/") ?? continue
+            let denominator = std.num.parse_f64(pair.after) ?? continue
+            if denominator == 0.0 { continue }
+            let n = (std.num.parse_f64(pair.before) ?? continue) / denominator
+            value = match field {
+                "FocalLength" => "${html.format_f64(std.f64.floor(n), 0)}mm"
+                "ApertureValue" => "f/${html.format_f64(n, 1)}"
+                _ => "1/${html.format_f64(std.f64.pow(2.0, n), 0)}s"
+            }
+        }
+        props.insert(label.clone(), move value)
+    }
+    let keys = props.keys_view().to_vec()
+    keys.sort()
+    let rows = ""
+    for label in keys {
+        let icon = if label == "capture time" { "fa-regular fa-calendar" } else { "fa-solid fa-camera-retro" }
+        rows.push("""
+
+                <tr>
+                  <th class="is-capitalized">
+                    <span class="icon"><i class="$icon"></i></span>
+                    $label
+                  </th>
+                  <td>${media_text(props.get(label) ?? "")}</td>
+                </tr>
+                ${""}
+        """)
+    }
+    """
+    <div class="modal" id="properties-dialog">
+      <div class="modal-background"></div>
+      <div class="modal-card">
+
+        <header class="modal-card-head">
+          <div class="modal-card-title">Page Properties</div>
+          <button class="delete" aria-label="close" onclick="document.getElementById('properties-dialog').classList.remove('is-active')"></button>
+        </header>
+
+        <section class="modal-card-body">
+          <table class="table is-hoverable is-striped is-fullwidth">
+            $rows
+          </table>
+        </section>
+      </div>
+    </div>
+    """
+}
+
+priv fn photo_page(c: Config, photo: Photo, garden: Map<str,Page>) -> str {
+    let title = photo_name(photo.path)
+    let header = shell_header(c, title, Page { title: title.clone() }, garden)
+    let properties = photo_properties(photo)
+    let button = if properties == "" { "" } else {
+        """
+        <a class="button is-small" href="#" onclick="document.getElementById('properties-dialog').classList.add('is-active')" title="Page properties">
+                <span class="icon">
+                  <i class="fa-solid fa-info"></i>
+                </span>
+              </a>
+        """
+    }
+    """
+    $header$properties<div class="columns content is-mobile">
+
+      <div class="column">
+        \n  </div>
+
+      <div class="column is-narrow">
+        <div class="buttons">$button</div>
+      </div>
+
+    </div>
+
+    <div class="view" style="view-transition-name: page-content;" >${c.before}<center>
+      <img src="/${media_url(photo.path)}">
+    </center>
+    \n${c.after}
+    </div>
+
+    <script>
+     document.querySelectorAll('.view table').forEach(t => {
+         t.classList.add('table', 'is-bordered', 'is-striped', 'is-hoverable', 'is-fullwidth')
+     })
+    </script>\n\n\n${shell_footer()}
+    """
+}
+
+priv fn media_files(c: Config, garden: Map<str, Page>, mut files: Map<str,str>, mut binary: Map<str,Vec<u8>>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !c.enabled("photos") || !c.enabled("shortcode") { return }
+    let roots = std.Set.new<str>()
+    for name in garden.keys_view() {
+        let .Some(page) = garden.get_view(name) else { continue }
+        for root in page.albums { let _ = roots.insert(root.clone()) }
+    }
+    for root in roots.items_view() {
+        for photo in album(c.source, root) ?? continue {
+            let path = photo.path
+            let thumb = "+/photos/thumbnail/$path"
+            if binary.contains(thumb) { continue }
+            let key = std.enc.hex_str(std.crypto.sha256(path))
+            if (try std.sys.Fs.read("${c.source}/.cache/photo-$key")) is .Ok(bytes) {
+                binary.insert(move thumb, move bytes)
+            } else {
+                let cmd = std.sys.command("magick")
+                cmd.args = ["./$path[0]", "-sample", "700x", "-strip", "png:-"]
+                cmd.cwd = c.source.clone()
+                if (try std.sys.run_bytes(cmd, 0)) is .Ok(result) {
+                    if result.status == .Code(0) && !result.truncated { binary.insert(thumb.clone(), move result.stdout) }
+                }
+                if !binary.contains(thumb) { binary.insert(move thumb,std.sys.Fs.read("${c.source}/$path")?) }
+            }
+            if !path.starts_with("public/") { binary.insert(path.clone(), std.sys.Fs.read("${c.source}/$path")?) }
+            files.insert("+/photos/photo/$path/index.html", photo_page(c, photo, garden))
+        }
+    }
+}
+
+priv fn cached_preview(source: str, link: str) -> Option<str> needs { std.sys.Fs } {
+    let decoded = ""
+    std.url.decode_segment(link, mut decoded) ?? return .None
+    let key = std.enc.hex_str(std.crypto.sha256(decoded))
+    let data = std.sys.Fs.read_text("$source/.cache/$key.json") ?? return .None
+    let meta = std.json.Cursor.new(data)
+    let title = meta.str_or("Title", "") ?? return .None
+    let description = meta.str_or("Description", "") ?? return .None
+    let image = meta.str_or("Image", "") ?? return .None
+    if image.starts_with("/") {
+        let base = std.url.parse(meta.str_or("URL", decoded) ?? decoded) ?? return .None
+        image = "${base.origin()}$image"
+    }
+    if !html.is_safe_url(image) { image = "" }
+    let label = if title == "" { decoded.clone() } else { move title }
+    let card = """
+        <div>  <a href="${media_url(decoded)}">    <img src="${media_url(image)}" loading="lazy" class="mr-3 is-pulled-left" style="display: block; border-radius: 0.5em; object-fit: cover; object-position: 0 50%; max-height: 10em; width: 10em;"/>    <strong style="display:block;overflow: hidden;                   text-overflow: ellipsis;                   display: -webkit-box;                   -webkit-line-clamp: 1; /* number of lines to show */                   line-clamp: 1;                   -webkit-box-orient: vertical;">        ${media_text(label)}    </strong>  </a>  ${media_text(description)}  <div class="is-clearfix"></div></div>
+        """
+    .Some(card.replace("\n", ""))
+}
+
+priv fn media_preview(source: str, line: str) -> str needs { std.sys.Fs } {
+    let text = line.clone()
+    if line.starts_with("<a href=\"") && line.ends_with("</a>") {
+        let pair = std.text.split_once(line, "\">") ?? return line.clone()
+        text = std.text.strip_suffix(pair.after, "</a>") ?? return line.clone()
+        if pair.before != "<a href=\"$text" { return line.clone() }
+    }
+    if text.starts_with("http") && text.contains("<a href=\"/") {
+        let out = ""
+        let pos: u64 = 0
+        while pos < text.len() {
+            let start = text.find_from("<a href=\"/", pos) ?? break
+            let end = text.find_from("\">", start) ?? return line.clone()
+            let close = text.find_from("</a>", end+2) ?? return line.clone()
+            out.push(text[pos..start])
+            out.push(text[end+2..close])
+            pos = close+4
+        }
+        out.push(text[pos..text.len()])
+        text = move out
+    }
+    if text.contains("<") || text.contains(">") || std.text.split_whitespace(text).len() != 1 { return line.clone() }
+    let link = html.decode_entities(text)
+    let lower = std.text.ascii_lower_str(link)
+    if !lower.starts_with("https://") {
+        if lower.starts_with("http://") { return cached_preview(source, link) ?? line.clone() }
+        return line.clone()
+    }
+    let src = html.escape_attr(link)
+    if photo_type(lower) || lower.ends_with(".webp") || lower.ends_with(".svg") {
+        return "<img src=\"$src\" alt=\"\">"
+    }
+    for prefix in ["https://www.youtube.com/watch?v=", "https://youtu.be/"] {
+        if lower.starts_with(prefix) && link.len() > prefix.len() {
+            let id = html.escape_attr(link[prefix.len()..link.len()].clone())
+            return """
+                <figure class="image is-16by9 mx-0">
+                \t<iframe class="has-ratio" width="560" height="315" src="https://www.youtube-nocookie.com/embed/$id" style="border-radius:0.5em;" frameborder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen></iframe>
+                </figure>
+                """
+        }
+    }
+    if lower.starts_with("https://giphy.com/gifs/") {
+        if (try std.text.rsplit_once(link, "-")) is .Ok(pair) && pair.after != "" {
+            return "<img src=\"https://media.giphy.com/media/${html.escape_attr(pair.after)}/giphy.gif\" alt=\"\">"
+        }
+    }
+    let parts = lower.split("/")
+    if parts.len() == 6 && parts[3] != "" && parts[5] != "" {
+        if (parts[2] == "twitter.com" || parts[2] == "x.com") && parts[4] == "status" {
+            for i in 0..parts[5].len() {
+                if !std.text.is_ascii_digit(parts[5].byte(i)) { return line.clone() }
+            }
+            let path = html.escape_attr(link[8+parts[2].len()..link.len()].clone())
+            return """
+                <blockquote class="twitter-tweet">
+                \t<a href="https://twitter.com$path"></a>
+                </blockquote><script async src="https://platform.twitter.com/widgets.js" charset="utf-8"></script>
+                """
+        }
+        if parts[2] == "www.facebook.com" && parts[4] == "posts" {
+            for i in 0..parts[5].len() {
+                if !std.text.is_ascii_alnum(parts[5].byte(i)) { return line.clone() }
+            }
+            let encoded = ""
+            std.url.encode_component(mut encoded, link)
+            return """
+                <iframe src="https://www.facebook.com/plugins/post.php?show_text=true&width=500&href=$encoded" width="500" height="271" style="border:none;overflow:hidden" scrolling="no" frameborder="0" allowfullscreen="true" allow="autoplay; clipboard-write; encrypted-media; picture-in-picture; web-share"></iframe>
+                """
+        }
+    }
+    cached_preview(source, link) ?? line.clone()
+}
+
+priv fn preview_markdown(root:str, source:str) -> str needs { std.sys.Fs } {
+    let rows = source.split("\n")
+    for row in mut rows {
+        if !row.starts_with("https://") && !row.starts_with("http://") { continue }
+        let embed = media_preview(root,row)
+        if embed.starts_with("<img ") {
+            row = "![](${embed.split("\"")[1]})"
+        } else if embed.starts_with("<div>") { row = move embed }
+        else if embed.starts_with("<") { row = "\n$embed" }
+    }
+    std.text.join(rows,"\n")
+}
+
+priv fn image_columns(text: str) -> Option<str> {
+    let out = "<div class=\"columns\">"
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos < text.len() {
+        if text.byte(pos) == '\n' {
+            pos += 1
+            continue
+        }
+        if !text[pos..text.len()].starts_with("<img ") { return .None }
+        let end = text.find_from(">", pos) ?? return .None
+        out.push("<div class=\"column\">${text[pos..end+1]}</div>")
+        pos = end+1
+        count += 1
+    }
+    if count < 2 { .None } else { .Some("$out</div>") }
+}
+
+priv fn media_html(c: Config, body: str) -> str needs { std.sys.Fs } {
+    let images = c.enabled("images")
+    let previews = c.enabled("link-preview")
+    if (!images || !body.contains("<img ")) && (!previews || !body.contains("://")) { return body.clone() }
+    let out = ""
+    let pos: u64 = 0
+    while pos < body.len() {
+        let start = body.find_from("<p", pos) ?? break
+        let open = body.find_from(">", start) ?? break
+        let tag = body[start..open+1].clone()
+        if tag != "<p>" && tag != "<p dir=\"auto\">" {
+            out.push(body[pos..open+1])
+            pos = open+1
+            continue
+        }
+        let end = body.find_from("</p>", open+1) ?? break
+        out.push(body[pos..start])
+        let text = body[open+1..end].clone()
+        if previews && text.contains("://") && !text.contains("<code") {
+            let lines = text.split("\n")
+            for line in mut lines {
+                if line.contains("://") { line = media_preview(c.source, line) }
+            }
+            text = std.text.join(lines, "\n")
+        }
+        pos = end+4
+        if images && image_columns(text.replace("<br>\n","\n")) is .Some(columns) {
+            out.push(columns)
+            if pos < body.len() && body.byte(pos) == '\n' { pos += 1 }
+        } else if text.starts_with("<figure ") || text.starts_with("<blockquote ") || text.starts_with("<iframe ") || text.starts_with("<div>") { out.push(text) }
+        else { out.push("$tag$text</p>") }
+    }
+    out.push(body[pos..body.len()])
+    move out
+}

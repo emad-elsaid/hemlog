@@ -1,0 +1,553 @@
+namespace hemlog
+
+priv fn widget_attr(s: str) -> str {
+    html.escape_attr(s).replace("&quot;", "&#34;")
+}
+
+priv fn widget_text(s: str) -> str {
+    widget_attr(s).replace("+", "&#43;")
+}
+
+priv fn widget_url(s: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) || (b < 128 && r"-._~!#$&*+,/:;=?@[]".contains(s[i..i+1])) { continue }
+        if b == '%' && i+2 < s.len() && std.text.is_ascii_hexdigit(s.byte(i+1)) && std.text.is_ascii_hexdigit(s.byte(i+2)) { continue }
+        if start < i { out.push(s[start..i]) }
+        out.push("%")
+        std.text.push_hex_u64(mut out, b.to_u64(), 2)
+        start = i+1
+    }
+    out.push(s[start..s.len()])
+    widget_text(out)
+}
+
+priv fn toc_title(s: str) -> str {
+    let text = ""
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '<' {
+            let end = s.find_from(">", i) ?? break
+            let tag = s[i..end]
+            if tag.starts_with("<a class=\"show-on-parent-hover") {
+                if i > start && s.byte(i-1) == ' ' { i -= 1 }
+                text.push(s[start..i])
+                break
+            }
+            if tag.starts_with("<a href=\"/+/date/") || tag.starts_with("<a href=\"/+/tag/") {
+                if i > start && s.byte(i-1) == ' ' { i -= 1 }
+                text.push(s[start..i])
+                i = (s.find_from("</a>", end) ?? break) + 4
+                if tag.starts_with("<a href=\"/+/date/") && i < s.len() && s.byte(i) == ' ' { i += 1 }
+            } else {
+                text.push(s[start..i])
+                i = end+1
+            }
+            start = i
+        } else if s.byte(i) == '&' && s[i..s.len()].starts_with("&#x") {
+            let end = s.find_from(";", i) ?? break
+            text.push(s[start..i])
+            i = end+1
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if i == s.len() { text.push(s[start..i]) }
+    move text
+}
+
+priv fn before_widgets(c: Config, _name: str, page: Page) -> str {
+    let out = if c.enabled("toc") { widget_toc(page) } else { "" }
+    if c.enabled("custom-widget") { out.push(c.before) }
+    move out
+}
+
+priv fn widget_toc(page: Page) -> str {
+    let items = ""
+    let pos: u64 = 0
+    let empty = ""
+    while pos < page.body.len() {
+        let h = page.body.find_from("<h1 ", pos) ?? break
+        let end = page.body.find_from(">", h) ?? break
+        pos = end+1
+        let attr = page.body[h..end]
+        let key = (attr.find(" id=\"") ?? continue)+5
+        let id = widget_url(attr[key..attr.find_from("\"", key) ?? continue])
+        let close = page.body.find_from("</h1>", pos) ?? break
+        let title = toc_title(page.body[pos..close])
+        pos = close+5
+        let item = "\n      \n<li>\n  <a href=\"#$id\">$title</a>\n  \n</li>\n\n      "
+        if title.is_empty() {
+            empty = item
+        } else {
+            items.push(item)
+            empty = ""
+        }
+    }
+    items.push(empty)
+    if items.is_empty() { return "" }
+    toc_menu(items)
+}
+
+priv fn widget_banner(page: Page) -> bool {
+    if page.image == "" || page.image == "#" { return false }
+    if page.raw == "" { return true }
+    let start = if page.raw.starts_with("---\n") { (page.raw.find("\n---\n") ?? return false)+5 } else { 0 }
+    std.text.trim_start_view(page.raw[start..page.raw.len()]).starts_with("![")
+}
+
+priv fn widget_page(name: str, page: Page) -> str {
+    let title = page.props.get("title") ?? (std.path.file_name(name) ?? name.clone())
+    let img = ""
+    if widget_banner(page) {
+        let src = html.decode_entities(page.image)
+        if !src.starts_with("/") && !src.starts_with("http") {
+            let dir = std.path.parent(name) ?? ""
+            src = std.path.normalize("/$dir/$src")
+        }
+        img = "\n      <img src=\"${widget_url(src)}\" loading=\"lazy\" class=\"mr-3 is-pulled-left\" style=\"display: block; border-radius: 0.5em; object-fit: cover; object-position: 0 50%; max-height: 3em; width: 6em;\"/>\n      "
+    }
+    """
+    <a href="/${widget_url(name)}" dir="auto" class="is-clearfix">
+
+          $img
+
+          <span class="is-block">
+            ${widget_text(page.emoji)}
+            ${""}
+            ${""}
+              ${widget_text(title)}
+            ${""}
+          </span>
+          <time class="has-text-grey is-size-7" dir="auto">${date_label(page.modified)}</time>
+        </a>
+    """
+}
+
+priv fn widget_pages(label: str, mut names: Vec<str>, garden: Map<str, Page>) -> str {
+    if names.is_empty() { return "\n" }
+    names.sort()
+    let out = "\n<h1> $label </h1>\n<aside class=\"menu\" dir=\"auto\">\n  <div class=\"menu-list\" dir=\"auto\">"
+    for key in names {
+        if garden.get_view(key) is .Some(other) { out.push(widget_page(key, other)) }
+    }
+    out.push("</div>\n</aside>\n\n\n")
+    move out
+}
+
+priv fn after_widgets(c: Config, name: str, page: Page, garden: Map<str, Page>) -> str {
+    let backlinks = name != c.index && c.enabled("autolink-pages")
+    let related = name != c.index && c.enabled("hashtags")
+    let tags = std.Set.new<str>()
+    if related {
+        for tag in page.tags { let _ = tags.insert(std.text.lower(tag)) }
+    }
+    let sources: Vec<str> = []
+    let matches: Vec<str> = []
+    if backlinks || tags.len() > 0 {
+        for key in garden.keys_view() {
+            if key == name { continue }
+            let .Some(other) = garden.get_view(key) else { continue }
+            if backlinks && other.links.contains(name) { sources.push(key.clone()) }
+            if tags.len() > 0 {
+                for tag in other.tags {
+                    if tags.contains(std.text.lower(tag)) {
+                        matches.push(key.clone())
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let out = ""
+    if backlinks { out.push(widget_pages("Backlinks", mut sources, garden)) }
+    if c.enabled("custom-widget") { out.push(c.after) }
+    if related { out.push(widget_pages("See Also", mut matches, garden)) }
+    if c.enabled("sql_table") && page.body.contains("<table") {
+        let threshold = std.num.parse_i64(c.flags.get("sql-table.threshold") ?? "100") ?? 100
+        if has_large_table(page.body, threshold) { out.push(sql_script(threshold)) }
+    }
+    if c.enabled("disqus") {
+        let domain = c.flags.get("disqus") ?? ""
+        if !domain.is_empty() { out.push(disqus_script(name, domain)) }
+    }
+    if c.enabled("giscus") { out.push(giscus_script(c.flags)) }
+    move out
+}
+
+priv fn has_large_table(body: str, threshold: i64) -> bool {
+    let pos: u64 = 0
+    while pos < body.len() {
+        let table = body.find_from("<table", pos) ?? break
+        let end = body.find_from("</table>", table) ?? break
+        pos = end+8
+        let rows = body[table..end]
+        let head = rows.find("</thead>") ?? continue
+        if std.text.count(rows[head..rows.len()], "<tr").to_i64() >= threshold { return true }
+    }
+    false
+}
+
+priv fn giscus_script(flags: Map<str, str>) -> str {
+    let repo = flags.get("giscus-repo") ?? ""
+    let id = flags.get("giscus-repo-id") ?? ""
+    let category = flags.get("giscus-category") ?? ""
+    let category_id = flags.get("giscus-category-id") ?? ""
+    if repo == "" || id == "" || category == "" || category_id == "" { return "" }
+    let mapping = flags.get("giscus-mapping") ?? "pathname"
+    let theme = flags.get("giscus-theme") ?? "preferred_color_scheme"
+    let lang = flags.get("giscus-lang") ?? "en"
+    """
+
+    <script src="https://giscus.app/client.js"
+            data-repo="${widget_attr(repo)}"
+            data-repo-id="${widget_attr(id)}"
+            data-category="${widget_attr(category)}"
+            data-category-id="${widget_attr(category_id)}"
+            data-mapping="${widget_attr(mapping)}"
+            data-strict="0"
+            data-reactions-enabled="1"
+            data-emit-metadata="0"
+            data-input-position="bottom"
+            data-theme="${widget_attr(theme)}"
+            data-lang="${widget_attr(lang)}"
+            crossorigin="anonymous"
+            async>
+    </script>
+    """
+}
+
+priv fn toc_menu(items: str) -> str {
+    """
+
+
+
+<style>
+ .table-of-contents{
+     position: sticky;
+     top: 8em;
+
+     #table-of-contents-list{
+         position: absolute;
+         top: 0;
+         left: 100%;
+         padding-left: 1em;
+         white-space: nowrap;
+
+         ul{
+             list-style: none;
+             margin: 0;
+             li a {
+                 max-width: 20em;
+                 overflow: hidden;
+                 text-overflow: ellipsis;
+             }
+         }
+     }
+ }
+</style>
+
+<script>
+ document.addEventListener("DOMContentLoaded", () => {
+     const links = document.querySelectorAll("#table-of-contents-list a");
+     const headings = document.querySelectorAll("h1");
+
+     const updateActiveLink = () => {
+         let activeLink = null;
+         let activeRect = null;
+         let lastOut = null;
+
+         headings.forEach((heading, index) => {
+             const rect = heading.getBoundingClientRect();
+             let inViewPort = rect.top >= 0 && rect.top < window.innerHeight;
+             let beforeActive = activeRect == null || rect.top < activeRect.top;
+             if (inViewPort && beforeActive) {
+                 activeLink = links[index];
+                 activeRect = rect;
+             }
+
+             let beforeViewPort = rect.top < 0;
+             if(beforeViewPort){
+                 lastOut = links[index];
+             }
+         });
+
+         links.forEach((link) => link.classList.remove("is-active"));
+         if (activeLink) {
+             activeLink.classList.add("is-active");
+         }else if(lastOut) {
+             lastOut.classList.add("is-active");
+         }
+     };
+
+     window.addEventListener("scroll", updateActiveLink);
+     updateActiveLink();
+ });
+</script>
+
+
+<aside class="menu is-hidden-touch table-of-contents">
+  <div id="table-of-contents-list">
+    <p class="menu-label">TABLE OF CONTENTS</p>
+    <ul class="menu-list">
+      $items
+    </ul>
+  </div>
+</aside>
+
+
+"""
+}
+
+priv fn disqus_script(name: str, domain: str) -> str {
+    let identifier = name.replace("\\", "\\\\").replace("\"", "\\\"").replace("'", "\\'")
+        .replace("<", "\\u003C").replace(">", "\\u003E").replace("&", "\\u0026").replace("=", "\\u003D")
+        .replace("\n", "\\u000A").replace("\r", "\\u000D").replace("\t", "\\u0009")
+    """
+
+<div id="disqus_thread"></div>
+<script>
+    /**
+    *  RECOMMENDED CONFIGURATION VARIABLES: EDIT AND UNCOMMENT THE SECTION BELOW TO INSERT DYNAMIC VALUES FROM YOUR PLATFORM OR CMS.
+    *  LEARN WHY DEFINING THESE VARIABLES IS IMPORTANT: https://disqus.com/admin/universalcode/#configuration-variables    */
+    /*
+    var disqus_config = function () {
+	  this.page.identifier = "$identifier";
+    };
+    */
+    (function() { // DON'T EDIT BELOW THIS LINE
+    var d = document, s = d.createElement('script');
+    s.src = 'https://$domain/embed.js';
+    s.setAttribute('data-timestamp', +new Date());
+    (d.head || d.body).appendChild(s);
+    })();
+</script>
+"""
+}
+
+priv fn sql_script(threshold: i64) -> str {
+    let script = r##"<script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/sql-wasm.js"></script>
+
+<script>
+ const tableName = 'input';
+
+ async function query(tableElement, sqlQuery) {
+     // First, convert HTML table to array of objects
+     function tableToJson(table) {
+         const headers = [...table.querySelectorAll('th')].map(th => th.textContent.trim());
+         const rows = [...table.querySelectorAll('tr')].slice(1);
+
+         return rows.map(row => {
+             const cells = [...row.querySelectorAll('td')];
+             return headers.reduce((obj, header, i) => {
+                 obj[header] = cells[i] ? cells[i].innerHTML.trim() : null;
+                 return obj;
+             }, {});
+         });
+     }
+
+     // Convert result back to HTML table
+     function createResultTable(results) {
+         const table = document.createElement('table');
+
+         // Copy class attribute from input table
+         if (tableElement.hasAttribute('class')) {
+             table.setAttribute('class', tableElement.getAttribute('class'));
+         }
+
+         // Create header row if we have results
+         if (results.length > 0) {
+             const thead = document.createElement('thead');
+             const headerRow = document.createElement('tr');
+
+             Object.keys(results[0]).forEach(key => {
+                 const th = document.createElement('th');
+                 th.innerHTML = key;
+                 headerRow.appendChild(th);
+             });
+
+             thead.appendChild(headerRow);
+             table.appendChild(thead);
+         }
+
+         // Create data rows
+         const tbody = document.createElement('tbody');
+         results.forEach(row => {
+             const tr = document.createElement('tr');
+             Object.values(row).forEach(value => {
+                 const td = document.createElement('td');
+                 td.innerHTML = value;
+                 tr.appendChild(td);
+             });
+             tbody.appendChild(tr);
+         });
+
+         table.appendChild(tbody);
+         return table;
+     }
+
+
+     try {
+         // Initialize SQL.js
+         const SQL = await initSqlJs({
+             locateFile: file => `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/${file}`
+         });
+
+         // Create a database
+         const db = new SQL.Database();
+
+         // Convert table to JSON
+         const data = tableToJson(tableElement);
+
+         // Create table and insert data
+         if (data.length > 0) {
+             // Generate CREATE TABLE statement
+             const columns = Object.keys(data[0])
+                                   .map(col => `"${col}" TEXT`)
+                                   .join(', ');
+
+             db.run(`CREATE TABLE ${tableName} (${columns})`);
+
+             // Insert data
+             data.forEach(row => {
+                 const columns = Object.keys(row).map(col => `"${col}"`).join(', ');
+                 const values = Object.values(row).map(val => `'${val}'`).join(', ');
+                 db.run(`INSERT INTO ${tableName} (${columns}) VALUES (${values})`);
+             });
+
+             // Execute query
+             const results = db.exec(sqlQuery);
+
+             // Convert results to array of objects
+             if (results.length > 0) {
+                 const columns = results[0].columns;
+                 const rows = results[0].values.map(row => {
+                     return columns.reduce((obj, col, i) => {
+                         obj[col] = row[i];
+                         return obj;
+                     }, {});
+                 });
+
+                 // Convert to HTML table and return
+                 return createResultTable(rows);
+             }
+         }
+
+         // Return empty table if no results
+         return createResultTable([]);
+
+     } catch (error) {
+         console.error('Error executing query:', error);
+         const errorTable = document.createElement('table');
+         // Copy class attribute from input table
+         if (tableElement.hasAttribute('class')) {
+             errorTable.setAttribute('class', tableElement.getAttribute('class'));
+         }
+         errorTable.innerHTML = `<tr><td>Error executing query: ${error.message}</td></tr>`;
+         return errorTable;
+     }
+ }
+
+const template = `
+<div class="mb-4">
+  <div class="field">
+    <div class="control is-expanded">
+      <textarea class="textarea" rows="5" placeholder="Enter SQL query. the following table name is input..."></textarea>
+    </div>
+    <div class="control">
+      <button class="button mt-2">Run Query</button>
+    </div>
+  </div>
+  <div class="help is-danger mt-2"></div>
+</div>
+`;
+
+function initializeTableQueries() {
+    const tables = document.getElementsByTagName('table');
+
+    Array.from(tables).forEach((table) => {
+        if(table.querySelectorAll('tbody tr').length < sqlTableThreshold){
+            return
+        }
+
+        // Create template element and parse HTML
+        const templateEl = document.createElement('template');
+        templateEl.innerHTML = template.trim();
+
+        // Clone the template content
+        const queryInterface = templateEl.content.cloneNode(true);
+
+        // Get references to elements
+        const wrapper = queryInterface.querySelector('.mb-4');
+        const input = queryInterface.querySelector('.textarea');
+        const button = queryInterface.querySelector('.button');
+        const errorContainer = queryInterface.querySelector('.help');
+
+        let resultTable = null;
+
+        // Add input event listener
+        input.addEventListener('input', (e) => {
+            if (e.target.value.trim() === '') {
+                table.style.display = '';
+                if (resultTable) {
+                    resultTable.remove();
+                    resultTable = null;
+                }
+                errorContainer.textContent = '';
+            }
+        });
+
+        // Add button click listener
+        button.addEventListener('click', async () => {
+            const sqlQuery = input.value.trim();
+
+            if (sqlQuery === '') {
+                errorContainer.textContent = 'Please enter a SQL query';
+                return;
+            }
+
+            try {
+                button.classList.add('is-loading');
+
+                if (resultTable) {
+                    resultTable.remove();
+                }
+
+                resultTable = await query(table, sqlQuery);
+                table.style.display = 'none';
+                wrapper.after(resultTable);
+                errorContainer.textContent = '';
+
+            } catch (error) {
+                errorContainer.textContent = `Error: ${error.message}`;
+                console.error('Query error:', error);
+
+                table.style.display = '';
+                if (resultTable) {
+                    resultTable.remove();
+                    resultTable = null;
+                }
+            } finally {
+                button.classList.remove('is-loading');
+            }
+        });
+
+        // Insert the query interface before the table
+        table.parentNode.insertBefore(queryInterface, table);
+    });
+}
+
+ // Initialize when DOM is ready
+ if (document.readyState === 'loading') {
+     document.addEventListener('DOMContentLoaded', initializeTableQueries);
+ } else {
+     initializeTableQueries();
+ }
+</script>
+"##
+    "$script<script>const sqlTableThreshold = $threshold</script>"
+}

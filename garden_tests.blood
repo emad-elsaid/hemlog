@@ -1,0 +1,31 @@
+namespace hemlog
+
+test "garden resolves nested links, protects code and groups tags" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("notes/docs")?
+        std.sys.Fs.make_dir_all("notes/.private")?
+        std.sys.write_text("notes/index.md", "[[docs/Two_Words]] #Notes `#hidden`")?
+        std.sys.write_text("notes/docs/Two_Words.md", "---\ntitle: Example\n---\n# Test\n")?
+        std.sys.write_text("notes/.private/secret.md", "secret")?
+        let garden = load("notes")?
+        assert garden.len() == 2
+        let files = render(Config { build: "out" }, garden)
+        assert files.get("index.html")?.contains("/docs/Two_Words")
+        assert files.get("docs/Two_Words/index.html")?.contains("Backlinks")
+        assert files.get("docs/Two_Words/index.html")?.contains("Example")
+        assert files.contains("+/tag/notes/index.html")
+        assert !files.contains("+/tag/hidden/index.html")
+        assert !files.get("index.html")?.contains("live.js")
+    }
+}
+
+test "markdown links contribute backlinks without double linking" {
+    let names = Map.new<str,Page>()
+    names.insert("Garden",Page {})
+    let page = Page {}
+    let ids = std.Set.new<str>()
+    let body = decorate(Config {},md.to_html("[Garden](/Garden/) and `Garden`"),link_index(names), Map.new(),mut page,mut ids)
+    assert page.links.len() == 1
+    assert body.contains("<a href=\"/Garden/\">Garden</a>")
+    assert body.contains("<code>Garden</code>")
+}

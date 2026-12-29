@@ -1,0 +1,317 @@
+namespace hemlog
+
+@derive(std.Json)
+priv struct PageMetadata {
+    name: str
+    path: str
+    mod_time: str
+    word_count: u64
+    links: Vec<str>
+}
+
+priv struct GardenStats {
+    words: u64 = 0
+    links: u64 = 0
+    incoming: Map<str, u64> = Map.new()
+    orphans: Vec<str> = []
+    broken: u64 = 0
+    affected: u64 = 0
+    duplicates: u64 = 0
+}
+
+priv fn wiki_links(source: str) -> Vec<str> {
+    let links: Vec<str> = []
+    let pos: u64 = 0
+    while pos < source.len() {
+        let start = (source.find_from("[[", pos) ?? break) + 2
+        let end = source.find_from("]", start) ?? break
+        pos = end + 1
+        if end > start && pos < source.len() && source.byte(pos) == ']' {
+            links.push(source[start..end].clone())
+            pos += 1
+        }
+    }
+    move links
+}
+
+priv fn markdown_links(source: str) -> Vec<str> {
+    let links: Vec<str> = []
+    md.parse_events(source, .Gfm) { batch, mut inlines =>
+        for event in batch.events {
+            let span = match event {
+                .Para { text, .. } => text
+                .Heading { text, .. } => text
+                .Table { text, .. } => text
+                _ => continue
+            }
+            inlines.parse(span.slice(batch.text)) { item =>
+                if item is .Link { dest, .. } {
+                    if dest.len() > 0 { links.push(std.text.from_utf8_lossy(dest)) }
+                }
+            }
+        }
+    }
+    move links
+}
+
+priv fn metadata(root: str) -> Vec<PageMetadata> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let result: Vec<PageMetadata> = []
+    for name in pages(root)? {
+        let path = "$root/$name.md"
+        let source = std.sys.Fs.read_text(path)?
+        let targets = std.Set.new<str>()
+        for link in wiki_links(source) { let _ = targets.insert(link.clone()) }
+        for link in markdown_links(source) { let _ = targets.insert(link.clone()) }
+        let links = targets.items_view().to_vec()
+        links.sort()
+        result.push(PageMetadata {
+            name: name.clone()
+            path: "$name.md"
+            mod_time: std.time.format_rfc3339(std.sys.Fs.lstat(path)?.modified)
+            word_count: std.text.split_whitespace(source).len()
+            links: move links
+        })
+    }
+    move result
+}
+
+priv fn internal_target(dest: str) -> Option<str> {
+    if dest.starts_with("#") || dest.starts_with("//") || (try std.url.parse(dest)).is_ok() { return .None }
+    let end = std.num.min(dest.find("#") ?? dest.len(), dest.find("?") ?? dest.len())
+    let path = std.path.normalize(dest[0..end].clone())
+    let name = std.text.strip_prefix(path, "/") ?? path
+    .Some(std.text.strip_suffix(name, ".md") ?? name)
+}
+
+priv fn increment(mut counts: Map<str, u64>, key: str) {
+    let count = counts.get(key) ?? 0
+    counts.insert(key.clone(), count + 1)
+}
+
+priv struct WordCounts {
+    total: u64
+    counts: Map<str, u64> = Map.new()
+}
+
+priv fn similar(a: WordCounts, b: WordCounts) -> bool {
+    if std.num.min(a.total, b.total) * 10 < std.num.max(a.total, b.total) * 9 { return false }
+    let overlap: u64 = 0
+    for key in a.counts.keys_view() {
+        overlap += std.num.min(a.counts.get(key) ?? 0, b.counts.get(key) ?? 0)
+    }
+    overlap * 10 >= (a.total + b.total - overlap) * 9
+}
+
+priv fn statistics(c: Config, names: Vec<str>) -> GardenStats needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let stats = GardenStats {}
+    let known = std.Set.new<str>()
+    for name in names { let _ = known.insert(name.clone()) }
+    let previous: Vec<WordCounts> = []
+    for name in names {
+        let source = std.sys.Fs.read_text("${c.source}/$name.md")?
+        let words = std.text.split_whitespace(source)
+        stats.words += words.len()
+        for target in wiki_links(source) {
+            increment(mut stats.incoming, target)
+            stats.links += 1
+        }
+        let before = stats.broken
+        for dest in markdown_links(source) {
+            let .Some(target) = internal_target(dest) else { continue }
+            increment(mut stats.incoming, target)
+            stats.links += 1
+            if !known.contains(target) { stats.broken += 1 }
+        }
+        if stats.broken > before { stats.affected += 1 }
+        if c.mode == "-doctor" && name != c.index && !words.is_empty() {
+            let bag = WordCounts { total: words.len() }
+            for token in words { increment(mut bag.counts, std.text.lower(token)) }
+            for other in previous {
+                if similar(bag, other) { stats.duplicates += 1 }
+            }
+            previous.push(move bag)
+        }
+    }
+    for name in names {
+        if !stats.incoming.contains(name) { stats.orphans.push(name.clone()) }
+    }
+    move stats
+}
+
+priv fn format_stats(stats: GardenStats, total: u64) -> str {
+    let line = "═══════════════════════════════════════"
+    let out = "\n$line\n    Digital Garden Statistics\n$line\n\n"
+    out.push("  Total Pages:            $total\n  Total Words:            ${stats.words}\n")
+    out.push("  Average Words per Page: ${stats.words / std.num.max(total, 1)}\n")
+    out.push("  Total Links:            ${stats.links}\n  Orphaned Pages:         ${stats.orphans.len()}\n\n")
+    let hubs = stats.incoming.keys_view().to_vec()
+    if !hubs.is_empty() {
+        hubs.sort_by { a, b =>
+            let x = stats.incoming.get(a) ?? 0
+            let y = stats.incoming.get(b) ?? 0
+            if x > y { .Less } else if x < y { .Greater } else { .Equal }
+        }
+        out.push("  Hub Pages (most connected):\n")
+        for i in 0..std.num.min(hubs.len(), 3) { out.push("    ${i+1}. ${hubs[i]}\n") }
+        out.push("\n")
+    }
+    "$out$line\n\n"
+}
+
+priv fn writable(root: str) -> bool needs { std.sys.Fs } {
+    let probe = std.sys.AtomicFile.create("$root/xlog-write-test", 0o600) ?? return false
+    let ok = (try probe.write_all("test")).is_ok()
+    std.sys.AtomicFile.abort(move probe)
+    ok
+}
+
+priv fn doctor(c: Config) -> (str, u8) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let issues = ""
+    let warnings = ""
+    let root = c.source
+    let names = pages(root) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                issues.push("  ✗ Source directory does not exist: $root\n")
+            } else if (try std.sys.Fs.lstat(root)) is .Ok(info) && info.kind != .Dir {
+                issues.push("  ✗ Source path is not a directory: $root\n")
+            } else {
+                issues.push("  ✗ Cannot access source directory: $root\n")
+            }
+            []
+        }
+    }
+    if !names.contains(c.index) {
+        let path = std.path.normalize("$root/${c.index}.md")
+        warnings.push("  ⚠ Index page not found: $path (xlog will show error on homepage)\n")
+    }
+    if !names.contains(c.missing) {
+        let path = std.path.normalize("$root/${c.missing}.md")
+        warnings.push("  ⚠ 404 page not found: $path (xlog will use default error page)\n")
+    }
+    if !names.any({ name => !name.contains("/") }) {
+        warnings.push("  ⚠ No markdown files (*.md) found in source directory: $root\n")
+    }
+    if !c.readonly && !writable(root) {
+        issues.push("  ✗ Source directory not writable (required when not in readonly mode): $root\n")
+    }
+    if c.bind == "" { issues.push("  ✗ Bind address is empty\n") }
+    if c.theme != "" && c.theme != "light" && c.theme != "dark" {
+        warnings.push("  ⚠ Invalid theme '${c.theme}' (valid options: light, dark). Will fall back to system preference.\n")
+    }
+    let stats = statistics(c, names)?
+    if stats.broken > 0 {
+        let noun = if stats.broken == 1 { "link" } else { "link(s)" }
+        warnings.push("  ⚠ Found ${stats.broken} broken internal $noun in ${stats.affected} page(s). Run with -list flag to see details.\n")
+    }
+    if !stats.orphans.is_empty() {
+        let noun = if stats.orphans.len() == 1 { "page" } else { "page(s)" }
+        let list = std.text.join(stats.orphans, ", ")
+        warnings.push("  ⚠ Found ${stats.orphans.len()} orphaned $noun with no incoming links: $list\n")
+    }
+    if stats.duplicates > 0 {
+        let noun = if stats.duplicates == 1 { "pair" } else { "pair(s)" }
+        warnings.push("  ⚠ Found ${stats.duplicates} $noun of pages with duplicate or similar content. Review and consolidate if appropriate.\n")
+    }
+    let editor = std.text.split_whitespace(if c.editor != "" { c.editor.clone() } else { std.sys.Env.var("EDITOR") ?? "" })
+    if (c.flags.get("gpg") ?? "") != "" && std.sys.which("gpg",.AllowScripts).is_none() {
+        issues.push("  ✗ gpg not found in PATH.\n")
+    }
+    if !editor.is_empty() && std.sys.which(editor[0], .AllowScripts).is_none() {
+        warnings.push("  ⚠ editor command '${editor[0]}' not found in PATH. Pages may fail to open for editing.\n")
+    }
+    if c.github.starts_with("http://") {
+        warnings.push("  ⚠ github.url should use https:// instead of http:// for security\n")
+    } else if c.github != "" && !c.github.starts_with("https://") {
+        warnings.push("  ⚠ github.url should start with http:// or https://: ${c.github}\n")
+    }
+    let parts = c.bind.split(":")
+    if parts.len() > 1 {
+        let port = std.num.parse_u64(parts[parts.len()-1]) ?? 0
+        if port > 0 && port < 1024 {
+            warnings.push("  ⚠ Binding to privileged port $port requires root/sudo. Use port >= 1024 or run with elevated privileges.\n")
+        }
+    }
+    let out = "\n"
+    if issues != "" { out.push("CRITICAL ISSUES:\n$issues\n") }
+    if warnings != "" { out.push("WARNINGS:\n$warnings\n") }
+    if issues != "" { return ("${out}Please fix critical issues before running xlog.\n", 1) }
+    if warnings != "" { return ("${out}Warnings noted. Xlog should run, but you may want to address these.\n", 0) }
+    ("\n✓ All checks passed! Your xlog configuration looks good.\n", 0)
+}
+
+priv fn completion(shell: str) -> Option<str> {
+    let flags = "$VALUES $SWITCHES"
+    if shell == "bash" {
+        let opts = flags.replace(" ", " -")
+        let out = "# bash completion for hemlog\n_hemlog_completion() {\n"
+        out.push(r#"    local cur="${COMP_WORDS[COMP_CWORD]}" prev="${COMP_WORDS[COMP_CWORD-1]}""#)
+        out.push("\n    local opts='-$opts'\n")
+        out.push(r#"    case "$prev" in
+        -theme) opts='light dark' ;;
+        -completion) opts='bash zsh fish' ;;
+        -source|-build) compopt -o dirnames; COMPREPLY=(); return ;;
+        -custom.*) compopt -o default; COMPREPLY=(); return ;;
+    esac
+    COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
+}
+complete -F _hemlog_completion hemlog
+"#)
+        return .Some(move out)
+    }
+    if shell != "zsh" && shell != "fish" { return .None }
+    let out = if shell == "zsh" { "#compdef hemlog\n_hemlog() {\n    _arguments" } else { "# fish completion for hemlog\n" }
+    for flag in flags.split(" ") {
+        let action = match flag {
+            "doctor" | "export-json" | "list" | "readonly" | "stats" | "version" | "serve-insecure" | "h" | "help" | "html" | "pandoc" => ""
+            "theme" => "light dark"
+            "completion" => "bash zsh fish"
+            "build" | "source" => "_directories"
+            "custom.head" | "custom.after_view" | "custom.before_view" => "_files"
+            _ => "value"
+        }
+        if shell == "zsh" {
+            out.push(" '-$flag")
+            if action == "value" { out.push(":value:") }
+            else if action.starts_with("_") { out.push(":path:$action") }
+            else if action != "" { out.push(":$flag:($action)") }
+            out.push("'")
+        } else {
+            out.push("complete -c hemlog -o $flag")
+            if action.starts_with("_") { out.push(" -r -F") }
+            else if action == "value" { out.push(" -r") }
+            else if action != "" { out.push(" -r -a '$action'") }
+            out.push("\n")
+        }
+    }
+    if shell == "zsh" {
+        out.push("\n}\n")
+        out.push(r#"if [[ $funcstack[1] == _hemlog ]]; then _hemlog "$@"; else compdef _hemlog hemlog; fi
+"#)
+    }
+    .Some(move out)
+}
+
+priv fn report(c: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    match c.mode {
+        "-completion" => {
+            let .Some(script) = completion(c.completion) else {
+                std.sys.Stdio.eprintln("Unknown shell: ${c.completion}. Supported: bash, zsh, fish")
+                return 1
+            }
+            std.sys.Stdio.write_out(script)?
+        }
+        "-doctor" => {
+            let (out, status) = doctor(c)?
+            std.sys.Stdio.write_out(out)?
+            return status
+        }
+        "-stats" => {
+            let names = pages(c.source)?
+            std.sys.Stdio.write_out(format_stats(statistics(c, names)?, names.len()))?
+        }
+        "-export-json" => std.sys.Stdio.write_out("${std.json.encode_pretty(metadata(c.source)?)}\n")?
+        _ => return 2
+    }
+    0
+}

@@ -1,0 +1,573 @@
+namespace hemlog
+
+priv fn highlight(c: Config, body: str) -> str {
+    let latte = (c.flags.get("codestyle") ?? "dracula") == "catppuccin-latte"
+    let out = ""
+    let pos: u64 = 0
+    let prefix = "<pre><code class=\"language-"
+    let close = "</code></pre>"
+    while pos < body.len() {
+        let start = body.find_from("<pre><code", pos) ?? break
+        let open = body.find_from(">", start + 10) ?? break
+        let end = body.find_from(close, open + 1) ?? break
+        let tag = body[start..open]
+        let lang = if tag.starts_with(prefix) && tag.ends_with("\"") && tag.len() > prefix.len() {
+            std.text.ascii_lower_str(body[start + prefix.len()..open - 1].clone())
+        } else { "" }
+        out.push(body[pos..start])
+        pos = end + close.len()
+        let raw = body[open + 1..end].clone()
+        if (lang == "" && tag != "<pre><code") || raw.contains("<") {
+            out.push(body[start..pos])
+            continue
+        }
+        let lexer = match lang {
+            "sh" | "shell" | "bash" | "zsh" | "ksh" => "bash"
+            "golang" => "go"
+            "rb" => "ruby"
+            "javascript" => "js"
+            "yml" => "yaml"
+            "py" => "python"
+            "txt" | "plaintext" => "text"
+            "markdown" | "md" => "markdown"
+            "go" | "ruby" | "zig" | "python" | "js" | "yaml" | "json" | "html" | "xml" | "csv" | "text" | "systemd" | "cpp" | "c" | "css" | "elisp" | "sql" | "docker" | "erb" => lang.clone()
+            _ => ""
+        }
+        if lexer == "" {
+            out.push(body[start..open + 1])
+            out.push(raw.replace("&#39;", "'"))
+            if !raw.is_empty() { out.push("\n") }
+            out.push(close)
+        } else {
+            code_block(mut out, lexer, html.decode_entities(raw), latte)
+            if pos < body.len() && body.byte(pos) == '\n' { pos += 1 }
+        }
+    }
+    out.push(body[pos..body.len()])
+    out
+}
+
+priv fn code_color(kind: str, latte: bool) -> str {
+    if !latte {
+        return match kind {
+            "keyword" | "namespace" | "constant" | "operator" | "tag" | "directive" => "ff79c6"
+            "function" | "class" | "attribute" => "50fa7b"
+            "builtin" | "variable" | "declaration" => "8be9fd;font-style:italic"
+            "type" => "8be9fd"
+            "comment" | "hashbang" => "6272a4"
+            "number" => "bd93f9"
+            "string" | "percent" | "symbol" | "escape" | "regex" | "interpolation" => "f1fa8c"
+            "heading" => "f8f8f2;font-weight:bold"
+            _ => ""
+        }
+    }
+    match kind {
+        "keyword" | "tag" => "8839ef"
+        "constant" | "number" | "module" => "fe640b"
+        "namespace" | "regex" => "179299"
+        "declaration" | "type" | "error" => "d20f39"
+        "operator" => "04a5e5;font-weight:bold"
+        "builtin" => "04a5e5"
+        "function" | "attribute" | "escape" => "1e66f5"
+        "class" => "df8e1d"
+        "variable" => "dc8a78"
+        "string" | "percent" | "symbol" | "interpolation" => "40a02b"
+        "comment" | "directive" => "9ca0b0;font-style:italic"
+        "hashbang" => "acb0be;font-style:italic"
+        "heading" => "fe640b;font-weight:bold"
+        "header" => "9ca0b0;font-weight:bold;font-style:italic"
+        "decorator" => "1e66f5;font-weight:bold"
+        _ => ""
+    }
+}
+
+priv fn code_span(mut out: str, kind: str, text: str, latte: bool) {
+    if text.is_empty() { return }
+    let color = code_color(kind, latte)
+    if color != "" { out.push("<span style=\"color:#$color\">") }
+    out.push(html.escape_text(text).replace("\"", "&#34;").replace("'", "&#39;").replace("&quot;", "&#34;"))
+    if color != "" { out.push("</span>") }
+}
+
+priv fn code_block(mut out: str, lang: str, src: str, latte: bool) {
+    let bg = if latte { "color:#4c4f69;background-color:#eff1f5" } else { "color:#f8f8f2;background-color:#282a36" }
+    let num = if latte { "8c8fa1" } else { "7f7f7f" }
+    out.push("<pre style=\"$bg;-webkit-text-size-adjust:none;\"><code>")
+    let lines = src.split("\n")
+    let width = std.text.show(lines.len()).len()
+    let state = CodeLexer {}
+    for i in 0..lines.len() {
+        if src.is_empty() { break }
+        let n = std.text.show(i + 1)
+        let pad = std.text.repeat(" ", width - n.len())
+        out.push("<span style=\"display:flex;\"><span style=\"white-space:pre;-webkit-user-select:none;user-select:none;margin-right:0.4em;padding:0 0.4em 0 0.4em;color:#$num\">$pad$n</span><span>")
+        let line = "${lines[i]}\n"
+        state.i = 0
+        state.previous = ""
+        let from: u64 = 0
+        let last = ""
+        while state.i < line.len() {
+            let start = state.i
+            let kind = code_token(mut state, line, lang)
+            if kind != last {
+                code_span(mut out, last, line[from..start], latte)
+                from = start
+                last = kind.clone()
+            }
+            if kind != "space" { state.previous = line[start..state.i].clone() }
+        }
+        code_span(mut out, last, line[from..line.len()], latte)
+        out.push("</span></span>")
+    }
+    out.push("</code></pre>")
+}
+
+priv struct CodeLexer {
+    i: u64 = 0
+    previous: str = ""
+    quote: u8 = 0
+    resume: u8 = 0
+    closing: u8 = 0
+    tag: bool = false
+    css: bool = false
+    value: bool = false
+    rule: bool = false
+    data: bool = false
+}
+
+priv fn code_byte(s: str, i: u64) -> u8 {
+    if i < s.len() { s.byte(i) } else { 0 }
+}
+
+priv fn code_ident(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b >= 128
+}
+
+priv fn code_word(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && code_ident(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn code_in(words: str, token: str) -> bool {
+    words.contains(" $token ")
+}
+
+priv fn code_token(mut st: CodeLexer, s: str, lang: str) -> str {
+    let a = st.i
+    let b = s.byte(a)
+    st.i += 1
+    while !s.is_char_boundary(st.i) { st.i += 1 }
+    let next = code_byte(s, st.i)
+    let rest = s[a..s.len()]
+    if lang == "ruby" && (st.data || s == "__END__\n") {
+        st.data = true
+        st.i = s.len()
+        return "comment"
+    }
+    if lang == "docker" {
+        if b == '\n' { return "error" }
+        if a == 0 {
+            st.i = code_word(s, st.i)
+            return "keyword"
+        }
+        if b == ' ' { return "space" }
+        st.i = s.len() - 1
+        return if st.previous == "FROM" || st.previous == "WORKDIR" { "string" } else { "" }
+    }
+    if lang == "markdown" {
+        if a == 0 && b == '#' {
+            st.i = s.len()
+            return "heading"
+        }
+        if st.previous == "[" && b != ']' {
+            st.i = s.find_from("]", a) ?? st.i
+            return "tag"
+        }
+        if st.previous == "(" && b != ')' {
+            st.i = s.find_from(")", a) ?? st.i
+            return "attribute"
+        }
+        return ""
+    }
+    if lang == "text" {
+        st.i = s.len()
+        return ""
+    }
+    if lang == "csv" {
+        if b == ',' || b == '\n' { return "punctuation" }
+        return "string"
+    }
+    if lang == "systemd" && b != '\n' {
+        if b == '=' { return "operator" }
+        if st.previous == "=" || b == '[' {
+            st.i = s.len() - 1
+            return if b == '[' { "keyword" } else { "string" }
+        }
+        st.i = s.find_from("=", a) ?? (s.len() - 1)
+        return "attribute"
+    }
+    if lang == "c" && s.starts_with("#") {
+        if s.starts_with("#include ") {
+            if b == ' ' { return "space" }
+            if b == '<' {
+                st.i = s.len() - 1
+                return "header"
+            }
+            if a == 0 { st.i = 8 }
+        } else { st.i = s.len() }
+        return "directive"
+    }
+    if st.closing != 0 && b == st.closing && st.quote == 0 {
+        st.quote = st.resume
+        st.closing = 0
+        return if b == ')' { "keyword" } else { "interpolation" }
+    }
+    if st.quote != 0 {
+        let percent = st.quote == '>' || st.quote == '=' || st.quote == ']' || st.quote == '}'
+        if b == st.quote { st.quote = 0 }
+        else if b == '\\' && st.quote != '`' && next != 0 {
+            st.i += 1
+            while !s.is_char_boundary(st.i) { st.i += 1 }
+            if lang == "zig" || (lang == "c" && st.quote == '"') || (lang == "ruby" && next != 'u') { return "escape" }
+        } else if st.quote != '\'' && lang == "ruby" && b == '#' && next == '{' {
+            st.i += 1
+            st.resume = st.quote
+            st.quote = 0
+            st.closing = '}'
+            return "interpolation"
+        } else if st.quote == '"' && lang == "bash" && b == '$' {
+            return shell_variable(mut st, s)
+        }
+        return if percent { "percent" } else { "string" }
+    }
+    if std.text.is_ascii_space(b) { return "space" }
+    if lang == "elisp" && b != '"' { return elisp_token(mut st, s, a) }
+    if lang == "css" || (st.css && !st.tag && b != '<') { return css_token(mut st, s, a) }
+    if lang == "erb" {
+        if rest.starts_with("<%") || rest.starts_with("%>") {
+            st.tag = b == '<'
+            st.i += 1
+            if code_byte(s, st.i) == '=' { st.i += 1 }
+            return "comment"
+        }
+        if !st.tag { return "" }
+    }
+    if lang == "bash" { return shell_token(mut st, s, a) }
+    if lang == "html" || lang == "xml" { return markup_token(mut st, s, a, lang == "xml") }
+    if lang == "yaml" && b != '#' {
+        let end = s.find_from(":", a) ?? s.len()
+        if end < s.len() && std.text.is_ascii_space(code_byte(s, end + 1)) && b != ':' {
+            st.i = end
+            return "tag"
+        }
+        if b == ':' || b == '-' { return "punctuation" }
+        st.i = s.len() - 1
+        if b == '"' || b == '\'' { return "string" }
+        if std.text.is_ascii_digit(b) { return "number" }
+        if code_in(" y n true false yes no null ", rest.trim()) { return "constant" }
+        return ""
+    }
+    if b == '#' && (lang == "ruby" || lang == "python" || lang == "yaml") {
+        st.i = s.len() - 1
+        return if next == '!' { "hashbang" } else { "comment" }
+    }
+    if b == '/' && next == '/' && lang != "ruby" {
+        st.i = if lang == "js" { s.len() } else { s.len() - 1 }
+        if lang == "go" && !std.text.is_ascii_space(code_byte(s, a + 2)) { return "directive" }
+        return "comment"
+    }
+    if lang == "json" && b == '"' {
+        while st.i < s.len() {
+            let ch = s.byte(st.i)
+            st.i += 1
+            if ch == '"' { break }
+            if ch == '\\' && st.i < s.len() { st.i += 1 }
+        }
+        return if code_byte(s, st.i) == ':' { "tag" } else { "string" }
+    }
+    if b == '"' || b == '\'' || b == '`' {
+        if lang == "go" && b == '"' && (s.find_from("\"", st.i) ?? s.len()) == s.len() { return "error" }
+        st.quote = b
+        return "string"
+    }
+    if b == '/'  && (lang == "ruby" || lang == "js") && next != ' ' {
+        let end = s.find_from("/", st.i) ?? s.len()
+        if end < s.len() {
+            st.i = code_word(s, end + 1)
+            return "regex"
+        }
+    }
+    if lang == "ruby" && b == '%' && (next == '{' || rest.starts_with("%w[") || next == '=' || next == '>') {
+        st.quote = match next {
+            '{' => '}'
+            'w' => ']'
+            _ => next
+        }
+        st.i += if next == 'w' { 2 } else { 1 }
+        return "percent"
+    }
+    if lang == "ruby" && rest.starts_with("<<-") && code_ident(code_byte(s, a + 3)) {
+        st.i = s.len()
+        return "string"
+    }
+    if lang == "ruby" && b == ':' && next == '+' {
+        st.i += 1
+        return "symbol"
+    }
+    if lang == "ruby" && b == ':' && code_ident(next) && st.previous != "::" && (a == 0 || !code_ident(s.byte(a - 1))) {
+        st.i = code_word(s, st.i)
+        return "symbol"
+    }
+    if b == '@' {
+        st.i = code_word(s, st.i)
+        return if lang == "zig" { "builtin" } else { "variable" }
+    }
+    if std.text.is_ascii_digit(b) {
+        st.i = code_word(s, st.i)
+        if lang != "ruby" && code_byte(s, st.i) == '.' && std.text.is_ascii_digit(code_byte(s, st.i + 1)) { st.i = code_word(s, st.i + 1) }
+        return "number"
+    }
+    if code_ident(b) {
+        st.i = code_word(s, st.i)
+        let after = code_byte(s, st.i)
+        if lang == "ruby" && (after == '?' || after == '!') { st.i += 1 }
+        if lang == "ruby" {
+            if after == ':' && code_byte(s, st.i + 1) != ':' && std.text.is_ascii_upper(b) { return "symbol" }
+            if st.previous == "def" && after == '.' { return "class" }
+            if st.previous == "." && s.trim().starts_with("def ") && !s[0..a].contains("(") { return "function" }
+        }
+        return code_name(lang, s[a..st.i], st.previous, after)
+    }
+    if lang == "go" {
+        if rest.starts_with("...") {
+            st.i += 2
+            return "operator"
+        }
+        if st.i < s.len() && next < 128 && code_in(" << >> <= >= &^ += -= *= /= %= &= |= && || <- ++ -- == != := ", s[a..st.i + 1]) {
+            st.i += 1
+            return "operator"
+        }
+        if b == '?' { return "error" }
+        return if "+-*/%&".contains(s[a..st.i]) { "operator" } else { "punctuation" }
+    }
+    if lang == "ruby" && b == ':' {
+        if next != ':' { return "punctuation" }
+        st.i += 1
+        return "operator"
+    }
+    let ops = match lang {
+        "ruby" | "erb" => ".[]+-*/%&|=!<>~^"
+        "python" => ".+-*/%&|=!<>~^"
+        "json" => ""
+        "cpp" | "c" => ":+-*/%&|=!<>~^?"
+        _ => "+-*/%&|=!<>~^?"
+    }
+    if ops.contains(s[a..st.i]) { "operator" } else { "punctuation" }
+}
+
+priv fn code_name(lang: str, name: str, prev: str, after: u8) -> str {
+    if lang == "go" {
+        if name == "package" || name == "import" { return "namespace" }
+        if code_in(" var func struct map chan type interface const ", name) { return "declaration" }
+        if code_in(" break default select case defer go else goto switch fallthrough if range continue for return ", name) { return "keyword" }
+        if code_in(" true false iota nil ", name) { return "constant" }
+        let typed = code_in(" uint uint8 uint16 uint32 uint64 int int8 int16 int32 int64 float float32 float64 complex64 complex128 byte rune string bool error uintptr ", name)
+        if after == '(' && (typed || code_in(" print println panic recover close complex real imag len cap append copy delete new make clear min max ", name)) { return "builtin" }
+        if typed || name == "any" { return "type" }
+        if after == '(' { return "function" }
+    } else if lang == "ruby" || lang == "erb" {
+        if prev == "def" { return "function" }
+        if std.text.is_ascii_upper(name.byte(0)) { return "class" }
+        if prev == "." { return "name" }
+        if code_in(" alias and begin break case class def defined? do else elsif end ensure false for if in loop module next nil not or private protected public redo rescue retry return super then true undef unless until when while yield ", name) { return "keyword" }
+        if code_in(" abort eval exec exit id load name open p print printf proc puts raise require require_relative self sleep sprintf system warn ", name) { return "builtin" }
+        if after == ':' { return "symbol" }
+    } else if lang == "zig" {
+        if code_in(" pub const fn var try catch if else for while return defer struct enum switch break continue test ", name) { return "keyword" }
+        if code_in(" void bool usize isize u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 ", name) { return "type" }
+        if after == '(' { return "function" }
+    } else if lang == "python" {
+        if prev == "def" { return "function" }
+        if prev == "from" { return "module" }
+        if name == "from" || name == "import" { return "namespace" }
+        if code_in(" def if else elif for while return pass yield class try except with as break continue lambda ", name) { return "keyword" }
+        if code_in(" True False None ", name) { return "constant" }
+        if code_in(" len print open range list dict int str bool float set ", name) { return "builtin" }
+    } else if lang == "js" {
+        if name == "function" || name == "var" || name == "let" { return "declaration" }
+        if code_in(" const if else for while return break continue switch case try catch new this typeof ", name) { return "keyword" }
+        if code_in(" window document console Math Array Object String ", name) { return "builtin" }
+        if code_in(" true false null undefined ", name) { return "constant" }
+    } else if lang == "json" { return "constant" }
+    else if lang == "cpp" || lang == "c" {
+        if prev == "class" { return "class" }
+        if name == "NULL" { return "builtin" }
+        if after == '(' && !code_in(" if for while switch return sizeof ", name) && !std.text.is_ascii_upper(name.byte(0)) { return "function" }
+        if after == '(' && lang == "c" { return if code_in(" if for while switch return sizeof ", name) { "keyword" } else { "function" } }
+        if code_in(" int bool char long void short double float unsigned signed size_t clock_t ", name) { return "type" }
+        if code_in(" class enum template public operator private protected const return this for while if else static struct break continue switch case ", name) { return "keyword" }
+    } else if lang == "sql" && code_in(" select count as from where and or between group by order desc asc limit insert delete into values update set join on ", std.text.ascii_lower_str(name)) { return "keyword" }
+    "name"
+}
+
+priv fn shell_variable(mut st: CodeLexer, s: str) -> str {
+    let next = code_byte(s, st.i)
+    if next == '{' || next == '(' {
+        st.i += 1
+        st.resume = st.quote
+        st.quote = 0
+        st.closing = if next == '{' { '}' } else { ')' }
+        return if next == '{' { "interpolation" } else { "keyword" }
+    }
+    if code_ident(next) { st.i = code_word(s, st.i) }
+    else if next < 128 && next != 0 && "#$?!_*@-".contains(s[st.i..st.i + 1]) { st.i += 1 }
+    else { return "" }
+    "variable"
+}
+
+priv fn shell_token(mut st: CodeLexer, s: str, a: u64) -> str {
+    let b = s.byte(a)
+    let next = code_byte(s, st.i)
+    if st.closing == '}' && b == '[' {
+        st.i = (s.find_from("]", a) ?? a) + 1
+        return "punctuation"
+    }
+    if b == '$' { return shell_variable(mut st, s) }
+    if b == '"' || b == '\'' {
+        st.quote = b
+        return "string"
+    }
+    if b == '#' {
+        if next == '!' {
+            st.i = s.len()
+            return "directive"
+        }
+        st.i = s.len() - 1
+        return "comment"
+    }
+    if b == '\\' {
+        if st.i < s.len() { st.i += 1 }
+        while !s.is_char_boundary(st.i) { st.i += 1 }
+        return "escape"
+    }
+    if "[]{}()=".contains(s[a..st.i]) { return "operator" }
+    if b == '&' || b == '|' {
+        if b != next { return "punctuation" }
+        st.i += 1
+        return "operator"
+    }
+    if b == '`' { return "symbol" }
+    if b == ';' || b == '<' { return "" }
+    if code_ident(b) {
+        let end = code_word(s, a)
+        let after = code_byte(s, end)
+        let name = s[a..end]
+        if after == '=' || st.closing == '}' {
+            st.i = end
+            return "variable"
+        }
+        if code_in(" if fi else while do done for then return function case select continue until esac elif ", name) {
+            st.i = end
+            return "keyword"
+        }
+        if (std.text.is_ascii_space(after) || after == ')' || after == '`') && code_in(" alias bg bind break builtin caller cd command compgen complete declare dirs disown echo enable eval exec exit export false fc fg getopts hash help history jobs kill let local logout popd printf pushd pwd read readonly set shift shopt source suspend test time times trap true type typeset ulimit umask unalias unset wait ", name) {
+            st.i = end
+            return "builtin"
+        }
+        if std.text.is_ascii_digit(b) && (after == ' ' || after == '\n') {
+            let j = a
+            while j < end && std.text.is_ascii_digit(s.byte(j)) { j += 1 }
+            if j == end {
+                st.i = end
+                return "number"
+            }
+        }
+    }
+    while st.i < s.len() {
+        let ch = s.byte(st.i)
+        if std.text.is_ascii_space(ch) || (ch < 128 && "=[]{}()$\"'`\\<&|;".contains(s[st.i..st.i + 1])) { break }
+        st.i += 1
+    }
+    ""
+}
+
+priv fn markup_token(mut st: CodeLexer, s: str, a: u64, xml: bool) -> str {
+    let b = s.byte(a)
+    if b == '<' {
+        if code_byte(s, st.i) == '%' { return "error" }
+        if s[a..s.len()].starts_with("<style>") { st.css = true }
+        if s[a..s.len()].starts_with("</style>") { st.css = false }
+        if code_byte(s, st.i) == '?' || code_byte(s, st.i) == '!' {
+            st.i = (s.find_from(">", a) ?? (s.len() - 1)) + 1
+            return "comment"
+        }
+        st.tag = true
+        if code_byte(s, st.i) == '/' { st.i += 1 }
+        return if xml { "tag" } else { "punctuation" }
+    }
+    if !st.tag { return "" }
+    if b == '>' || b == '/' {
+        if b == '>' { st.tag = false }
+        return if xml { "tag" } else { "punctuation" }
+    }
+    if b == '"' || b == '\'' {
+        st.quote = b
+        return "string"
+    }
+    if b == '=' { return if xml { "attribute" } else { "operator" } }
+    while st.i < s.len() && (code_ident(s.byte(st.i)) || s.byte(st.i) == '-') { st.i += 1 }
+    if st.previous == "<" || st.previous == "</" { "tag" } else { "attribute" }
+}
+
+priv fn elisp_token(mut st: CodeLexer, s: str, a: u64) -> str {
+    let b = s.byte(a)
+    if b == ';' {
+        st.i = s.len() - 1
+        return "comment"
+    }
+    if b == '(' || b == ')' { return "punctuation" }
+    if b == '#' && code_byte(s, st.i) == '\'' {
+        st.i += 1
+        return "function"
+    }
+    if b == ',' || b == '.' || b == '`' || (b == '\'' && code_byte(s, st.i) == '(') { return "operator" }
+    while st.i < s.len() {
+        let ch = s.byte(st.i)
+        if std.text.is_ascii_space(ch) || ch == '(' || ch == ')' { break }
+        st.i += 1
+    }
+    let name = s[a..st.i]
+    if b == '\'' || b == '?' { return "string" }
+    if b == '&' { return "keyword" }
+    if std.text.is_ascii_digit(b) { return "number" }
+    if name == "t" || name == "nil" { return "class" }
+    if b == ':' || code_in(" defvar defun interactive lambda provide push require setq when with-eval-after-load if let progn cond while unless ", name) { return "builtin" }
+    if code_in(" concat message string user-full-name ", name) { return "function" }
+    "variable"
+}
+
+priv fn css_token(mut st: CodeLexer, s: str, a: u64) -> str {
+    let b = s.byte(a)
+    if b == '{' { st.rule = true }
+    if b == '}' { st.rule = false }
+    if b == ';' || b == '}' { st.value = false }
+    if b == ':' && st.rule { st.value = true }
+    if !st.rule && "+~(),>".contains(s[a..st.i]) { return "operator" }
+    if st.value && (std.text.is_ascii_digit(b) || b == '-') {
+        while st.i < s.len() && (std.text.is_ascii_digit(s.byte(st.i)) || s.byte(st.i) == '.') { st.i += 1 }
+        return "number"
+    }
+    if !code_ident(b) && b != '!' && !(st.value && b == '#') { return "punctuation" }
+    while st.i < s.len() && (code_ident(s.byte(st.i)) || s.byte(st.i) == '-') { st.i += 1 }
+    if st.value {
+        if b == '!' { return "comment" }
+        if code_byte(s, st.i) == '(' { return "builtin" }
+        if code_in(" px em rem deg vh vw ", s[a..st.i]) { return "type" }
+        return "constant"
+    }
+    if st.previous == "." { return "class" }
+    if st.previous == "#" { return "constant" }
+    if st.previous == ":" { return "decorator" }
+    "keyword"
+}

@@ -1,0 +1,79 @@
+namespace hemlog
+
+test "metadata keeps raw destinations, while stats count repeated internal links" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("notes/docs")?
+        std.sys.write_text("notes/docs/a.md", "[[index]] [[index]] [p](/index.md?q#x) [web](https://a.org) [top](#a) ![pic](image.png) `[code](x)`")?
+        std.sys.write_text("notes/index.md", "[missing](ghost)")?
+        let rows = metadata("notes")?
+        assert rows.len() == 2
+        assert rows[0].path == "docs/a.md"
+        assert rows[0].word_count == 7
+        assert rows[0].links == ["#a", "/index.md?q#x", "https://a.org", "index"]
+        let _ = std.time.parse_rfc3339(rows[0].mod_time)?
+        let stats = statistics(Config { source: "notes" }, pages("notes")?)?
+        assert stats.words == 8
+        assert stats.links == 4
+        assert stats.incoming.get("index")? == 3
+        assert stats.orphans == ["docs/a"]
+        assert stats.broken == 1
+        assert format_stats(stats, 2).contains("1. index\n    2. ghost")
+    }
+}
+
+test "doctor distinguishes configuration errors from content warnings" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("notes")?
+        std.sys.write_text("notes/a.md", "one TWO two")?
+        std.sys.write_text("notes/b.md", "two\none two")?
+        std.sys.write_text("notes/index.md", "[a](a) [bad](missing) [more](gone) [[absent]]")?
+        let c = Config { source: "notes", mode: "-doctor", readonly: true, bind: ":80", theme: "bad" }
+        let (warnings, ok) = doctor(c)?
+        assert ok == 0
+        assert warnings.contains("404 page not found")
+        assert warnings.contains("2 broken internal link(s) in 1 page(s)")
+        assert warnings.contains("1 pair of pages")
+        assert warnings.contains("no incoming links: b, index")
+        assert warnings.contains("privileged port 80")
+        assert warnings.contains("Invalid theme")
+        c.bind = ""
+        let (issues, failed) = doctor(c)?
+        assert failed == 1
+        assert issues.contains("Bind address is empty")
+    }
+}
+
+test "doctor accepts mutually linked pages and leaves existing files alone" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("notes")?
+        std.sys.write_text("notes/index.md", "[error](/404/)")?
+        std.sys.write_text("notes/404.md", "[[index]]")?
+        std.sys.write_text("notes/.xlog-write-test", "keep")?
+        let (out, status) = doctor(Config { source: "notes", mode: "-doctor" })?
+        assert status == 0
+        assert out.contains("All checks passed")
+        assert std.sys.Fs.read_text("notes/.xlog-write-test")? == "keep"
+        assert std.sys.Fs.list("notes")?.len() == 3
+    }
+}
+
+test "empty garden has zero average, no hubs and empty JSON array" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("notes")?
+        assert std.json.encode_pretty(metadata("notes")?) == "[]"
+        let text = format_stats(GardenStats {}, 0)
+        assert text.contains("Average Words per Page: 0")
+        assert !text.contains("Hub Pages")
+    }
+}
+
+test "completion provides shell and theme choices for supported shells only" {
+    for shell in ["bash", "zsh", "fish"] {
+        let script = completion(shell) ?? ""
+        assert script.contains("hemlog")
+        assert script.contains("bash zsh fish")
+        assert script.contains("light dark")
+        assert script.contains("export-json")
+    }
+    assert completion("unknown").is_none()
+}

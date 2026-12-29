@@ -1,0 +1,216 @@
+namespace hemlog
+
+priv struct Page {
+    title: str = ""
+    raw: str = ""
+    body: str = ""
+    image: str = ""
+    emoji: str = ""
+    props: Map<str,str> = Map.new()
+    words: u64 = 0
+    modified: i64 = 0
+    links: Vec<str> = []
+    tags: Vec<str> = []
+    albums: Vec<str> = []
+    dates: Vec<str> = []
+    tasks: u64 = 0
+    done: u64 = 0
+    summary: str = ""
+    suffix: Vec<u8> = []
+}
+
+priv fn url(name: str) -> str {
+    let out = ""
+    for part in name.split("/") {
+        out.push("/")
+        std.url.encode_component(mut out, part)
+    }
+    "$out/"
+}
+
+priv fn anchor(name: str, label: str) -> str {
+    "<a href=\"${url(name)}\">${html.escape_text(label)}</a>"
+}
+
+priv fn word(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b >= 128
+}
+
+priv fn frontmatter(mut page: Page) -> str {
+    let source = page.raw.clone()
+    if !source.starts_with("---\n") { return move source }
+    let end = source.find("\n---\n") ?? return move source
+    for line in source[0..end].clone().lines() {
+        let colon = line.find(":") ?? continue
+        let key = line[0..colon].clone().trim()
+        let value = std.text.trim_matches(line[colon+1..line.len()].clone().trim(), "\"")
+        if key == "title" { page.title = value.clone() }
+        page.props.insert(move key, move value)
+    }
+    source[end+5..source.len()].clone()
+}
+
+priv fn load(root: str) -> Map<str,Page> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let c = Config { source: root.clone() }
+    let garden = read_notes(c)?
+    let result = Map.new<str,Page>()
+    let lookup = link_index(garden)
+    for name in garden.keys_view() {
+        let p = garden.get(name) ?? Page {}
+        let ids = std.Set.new<str>()
+        let body = decorate(c, md.to_html(p.body), lookup, Map.new(), mut p, mut ids)
+        p.body = body
+        result.insert(name.clone(),move p)
+    }
+    move result
+}
+
+priv fn read_notes(c: Config) -> Map<str,Page> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let garden = Map.new<str,Page>()
+    for name in pages(c.source)? {
+        let path = "${c.source}/$name.md"
+        let p = Page { title: name.clone(), raw: std.sys.Fs.read_text(path)?, modified: std.sys.Fs.lstat(path)?.modified.ns }
+        let source = if c.enabled("frontmatter") { frontmatter(mut p) } else { p.raw.clone() }
+        p.words = std.text.split_whitespace(source).len()
+        for line in source.lines() {
+            let t = line.trim()
+            if t.starts_with("- [ ]") || t.starts_with("* [ ]") { p.tasks += 1 }
+            if t.starts_with("- [x]") || t.starts_with("* [x]") {
+                p.tasks += 1
+                p.done += 1
+            }
+        }
+        p.body = if c.enabled("link-preview") && source.contains("://") { preview_markdown(c.source,source) } else { move source }
+        garden.insert(name.clone(),move p)
+    }
+    move garden
+}
+
+priv fn read_garden(c: Config) -> Map<str,Page> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let notes = read_notes(c)?
+    let extra = extra_pages(c)?
+    for name in extra.keys_view() {
+        notes.insert(name.clone(), extra.get(name) ?? continue)
+    }
+    let emoji = std.json.decode<Map<str,Vec<str>>>(std.sys.Fs.read_text("${c.bundle}/emoji.json")?) ?? Map.new()
+    let lookup = link_index(notes)
+    let garden = Map.new<str,Page>()
+    let blocks: Vec<str> = []
+    for name in notes.keys_view() {
+        let p = notes.get(name) ?? Page {}
+        if !extra.contains(name) {
+            if c.enabled("shortcode") && (p.body.contains("```") || p.body.contains("~~~") || p.body.contains(r"$") || p.body.contains("\n/") || p.body.starts_with("/")) {
+                blocks.push(name.clone())
+            }
+            let source = if p.body.contains("/hashtag-pages") {
+                let lines = p.body.split("\n")
+                for line in mut lines { if line.starts_with("/hashtag-pages") { line = "" } }
+                std.text.join(lines,"\n")
+            } else { p.body.clone() }
+            let body = article(c, source, lookup, emoji, mut p, name)
+            p.body = body
+        }
+        garden.insert(name.clone(), move p)
+    }
+    for name in blocks {
+        let original = notes.get(name) ?? Page {}
+        let sc = Shortcodes {}
+        let source = expand_blocks(mut sc,c,original.body,garden)?
+        if source == original.body { continue }
+        let p = original.clone()
+        p.albums = move sc.albums
+        let body = article(c, source, lookup, emoji, mut p, name)
+        p.body = body
+        garden.insert(name.clone(), move p)
+    }
+    let result = Map.new<str,Page>()
+    for name in garden.keys_view() {
+        let p = garden.get(name) ?? Page {}
+        if c.enabled("images") || c.enabled("link-preview") { p.body = media_html(c,p.body) }
+        if c.enabled("opengraph") {
+            let (summary,tail) = description_parts(c,name,p,garden)
+            p.summary = move summary
+            p.suffix = move tail
+        }
+        result.insert(name.clone(),move p)
+    }
+    move result
+}
+
+priv struct Mention {
+    key: str
+    name: str
+    badge: str
+}
+
+priv fn link_index(garden: Map<str,Page>) -> Map<u8,Vec<Mention>> {
+    let index = Map.new<u8,Vec<Mention>>()
+    let names = garden.keys_view().to_vec()
+    names.sort_by({ a,b => if a.len() > b.len() { .Less } else if a.len() < b.len() { .Greater } else { .Equal } })
+    for name in names {
+        let .Some(p) = garden.get_view(name) else { continue }
+        let parts = name.split("/")
+        let key = std.text.lower(parts[parts.len()-1])
+        if key == "" { continue }
+        let prefix = key.byte(0)
+        let bucket = index.remove(prefix) ?? []
+        let style = if p.done == p.tasks { "is-success" } else { "" }
+        let badge = if p.tasks == 0 { "" } else { "<span class=\"tag is-rounded $style\">${p.done}/${p.tasks}</span> " }
+        bucket.push(Mention { name:name.clone(), key:move key, badge:move badge })
+        index.insert(prefix,move bucket)
+    }
+    move index
+}
+
+priv fn article(c:Config, source:str, lookup:Map<u8,Vec<Mention>>, emoji:Map<str,Vec<str>>, mut p:Page, name:str = "") -> str {
+    let out = ""
+    let ids = std.Set.new<str>()
+    let i: u64 = 0
+    while i < source.len() {
+        let end = source.find_from("<hemlog-block>",i) ?? source.len()
+        let text = source[i..end].clone()
+        if c.enabled("wikilink") && text.contains("[[") { text = wiki_markdown(text) }
+        let opts = md.Options.gfm()
+        opts.heading_ids = true
+        opts.unsafe_html = true
+        let fragment = md.to_html_with(text, opts).replace("\n</code></pre>", "</code></pre>").replace("&lt;iframe ","<iframe ").replace("&lt;/iframe>","</iframe>")
+        let body = decorate(c,fragment,lookup,emoji,mut p,mut ids)
+        out.push(highlight(c,body))
+        if end == source.len() { break }
+        let close = source.find_from("</hemlog-block>",end+14) ?? break
+        out.push(source[end+14..close])
+        i = close+15
+    }
+    let tasks = out.replace("<input checked=\"\" disabled=\"\" type=\"checkbox\">","<input type=\"checkbox\" disabled checked>")
+        .replace("<input disabled=\"\" type=\"checkbox\">","<input type=\"checkbox\" disabled>")
+    let html = task_markup(c,p.raw,tasks,name)
+    if html.ends_with("</figure>\n") || html.ends_with("</div></div>\n") || html.ends_with("</script>\n") {
+        if !p.raw.ends_with("\n") { return html[0..html.len()-1].clone() }
+    }
+    move html
+}
+
+priv fn wiki_markdown(source:str) -> str {
+    let out = ""
+    let pos:u64 = 0
+    while pos < source.len() {
+        let start = source.find_from("[[",pos) ?? break
+        let end = source.find_from("]",start+2) ?? break
+        if end+1 >= source.len() || source.byte(end+1) != ']' {
+            out.push(source[pos..start+2])
+            pos = start+2
+            continue
+        }
+        let name = source[start+2..end].clone().trim()
+        if start > pos && source.byte(start-1) == '\\' {
+            out.push(source[pos..start-1])
+            out.push("[[$name]]")
+        } else {
+            out.push(source[pos..start])
+            out.push("[$name](/${name.replace(" ","_")})")
+        }
+        pos = end+2
+    }
+    out.push(source[pos..source.len()])
+    move out
+}

@@ -1,0 +1,42 @@
+namespace hemlog
+
+test "static index keeps the site title and omits the page heading" {
+    let c = Config { site: "Notes & Ideas", index: "Start", theme: "light", head: "<style></style>" }
+    let doc = static_page(c, "Start", Page { emoji: "🌱" }, "<p>Body</p>\n", Map.new())
+    assert doc.starts_with("<!DOCTYPE html>\n<html lang=\"en\"  data-theme=\"light\">\n")
+    assert doc.contains("<title>\n      Notes &amp; Ideas\n    </title> <link href=\"/+/feed.rss\" rel=\"alternate\" title=\"Notes \\u0026 Ideas\"")
+    assert doc.contains("<style></style><link rel=\"manifest\"")
+    assert !doc.contains("page-title;")
+    assert !doc.contains("setEmojiAsFavicon")
+    assert doc.contains("page-content;\" ><p>Body</p>\n</div>\n\n<script>")
+    assert doc.ends_with("</script>\n\n\n\n      </div>\n    </div>\n\n    <script src=\"/public/htmx.min.js\" defer></script>\n  </body>\n</html>\n")
+}
+
+test "static page uses frontmatter and preserves the original filename in edit links" {
+    let c = Config { site: "Garden", github: "https://example.org/edit", stars: ["Docs/A+B"] }
+    let page = Page { emoji: "📚" }
+    page.props.insert("title", "A < B")
+    page.props.insert("author", "O'Neil")
+    let garden = Map.new<str, Page>()
+    garden.insert("Docs/A+B", page.clone())
+    let doc = static_page(c, "Docs/A+B", page, "", garden)
+    assert doc.contains("<title>\n      📚\n         A &lt; B \n        |\n      Garden\n    </title>")
+    assert doc.contains("setEmojiAsFavicon('📚')\n</script>\n</head>")
+    assert doc.contains("href=\"/Docs/A&#43;B\"  class=\"navbar-item icon-text\"")
+    assert doc.contains("page-title;\">\n          📚\n            A &lt; B\n          </div>")
+    assert doc.contains("href=\"https://example.org/edit/Docs/A&#43;B.md\"  class=\"dropdown-item\"")
+    assert doc.find("<td>O&#39;Neil</td>")? < doc.find("            modified\n")?
+    assert doc.find("            modified\n")? < doc.find("<td>A &lt; B</td>")?
+}
+
+test "static lists map routes to dynamic page names and preserve body spacing" {
+    let c = Config { site: "Garden", disabled: ["all"] }
+    let doc = static_list(c, "+/tag/Go", "\n\n<aside></aside>\n\n", Map.new())
+    assert doc.contains("<title>\n      \n         #Go \n        |\n      Garden\n    </title>  </head>")
+    assert doc.contains("<div class=\"content pb-5\">\n\n<aside></aside>\n\n\n      </div>")
+    assert !doc.contains("properties-dialog")
+    assert !doc.contains("navbar-item icon-text")
+    assert shell_list_name("+/date/2-1-2006") == "2 January 2006"
+    assert shell_list_name("+/tags") == "Hashtags"
+    assert shell_list_name("+/recent") == "Recent"
+}

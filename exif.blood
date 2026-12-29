@@ -1,0 +1,104 @@
+namespace hemlog
+
+priv fn jpeg_metadata(path: str) -> Option<Map<str,str>> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let header = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 131072, mut header) ?? return .None
+    jpeg_exif(header.view_of())
+}
+
+priv fn jpeg_exif(data: [u8]) -> Option<Map<str,str>> {
+    if data.len() < 2 || std.bytes.load_u16_be(data, 0) != 0xffd8 { return .None }
+    let pos: u64 = 2
+    while pos < data.len() && data[pos] == 0xff {
+        pos += 1
+        while pos < data.len() && data[pos] == 0xff { pos += 1 }
+        if pos >= data.len() { return .None }
+        let marker = data[pos]
+        if marker == 0xda || marker == 0xd9 { return .Some(Map.new()) }
+        pos += 1
+        if pos+2 > data.len() { return .None }
+        let size = std.bytes.load_u16_be(data, pos).to_u64()
+        if size < 2 || pos+size > data.len() { return .None }
+        if marker == 0xe1 && size >= 8 && std.bytes.eq(data[pos+2..pos+8], "Exif\0\0") {
+            return (try tiff_exif(data[pos+8..pos+size])).ok()
+        }
+        pos += size
+    }
+    .None
+}
+
+priv fn exif_short(data: [u8], at: u64, le: bool) -> u64 {
+    if le { std.bytes.load_u16_le(data, at).to_u64() } else { std.bytes.load_u16_be(data, at).to_u64() }
+}
+
+priv fn exif_long(data: [u8], at: u64, le: bool) -> u64 {
+    if le { std.bytes.load_u32_le(data, at).to_u64() } else { std.bytes.load_u32_be(data, at).to_u64() }
+}
+
+priv fn exif_number(data: [u8], at: u64, le: bool, signed: bool) -> i64 {
+    if !signed { return exif_long(data, at, le).to_i64() }
+    if le { std.bytes.load_i32_le(data, at).to_i64() } else { std.bytes.load_i32_be(data, at).to_i64() }
+}
+
+priv fn exif_value(data: [u8], at: u64, le: bool) -> str fails { std.Malformed } {
+    let kind = exif_short(data, at+2, le)
+    let count = exif_long(data, at+4, le)
+    let value = at+8
+    if kind == 2 {
+        let start = if count <= 4 { value } else { exif_long(data, value, le) }
+        if start+count > data.len() { fail std.Malformed { at: value } }
+        let text = data[start..start+count]
+        let end = std.bytes.find_byte_opt(text, 0) ?? count
+        return std.text.from_utf8_slice(text[0..end])?
+    }
+    if count != 1 { fail std.Malformed { at: at+4 } }
+    if kind == 3 { return "${exif_short(data, value, le)}" }
+    if kind == 4 { return "${exif_long(data, value, le)}" }
+    let offset = exif_long(data, value, le)
+    if (kind != 5 && kind != 10) || offset+8 > data.len() { fail std.Malformed { at: value } }
+    "${exif_number(data, offset, le, kind == 10)}/${exif_number(data, offset+4, le, kind == 10)}"
+}
+
+priv fn tiff_exif(data: [u8]) -> Map<str,str> fails { std.Malformed } {
+    if data.len() < 8 { fail std.Malformed { at: 0 } }
+    let order = std.bytes.load_u16_be(data, 0)
+    let le = order == 0x4949
+    if (!le && order != 0x4d4d) || exif_short(data, 2, le) != 42 { fail std.Malformed { at: 0 } }
+    let tags = Map.new<str,str>()
+    let dir = exif_long(data, 4, le)
+    // Only IFD0 and its Exif subdirectory describe the original image.
+    for level in 0..2 {
+        if dir < 8 || dir+2 > data.len() { fail std.Malformed { at: dir } }
+        let count = exif_short(data, dir, le)
+        if dir+2+count*12 > data.len() { fail std.Malformed { at: dir } }
+        let next: u64 = 0
+        for i in 0..count {
+            let at = dir+2+i*12
+            let tag = exif_short(data, at, le)
+            if level == 0 && tag == 0x8769 {
+                next = exif_long(data, at+8, le)
+                continue
+            }
+            let key = match tag {
+                0x010f => "Make"
+                0x0110 => "Model"
+                0x0132 => "DateTime"
+                0x8827 => "ISOSpeedRatings"
+                0x9003 => "DateTimeOriginal"
+                0x9201 => "ShutterSpeedValue"
+                0x9202 => "ApertureValue"
+                0x920a => "FocalLength"
+                0xa433 => "LensMake"
+                0xa434 => "LensModel"
+                _ => continue
+            }
+            if !tags.contains(key) { tags.insert(move key, exif_value(data, at, le)?) }
+        }
+        if next == 0 { break }
+        dir = next
+    }
+    if tags.is_empty() { fail std.Malformed { at: dir } }
+    move tags
+}

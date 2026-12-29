@@ -1,0 +1,30 @@
+namespace hemlog
+
+test "description includes text children and ignores rendered widgets and code blocks" {
+    let page = Page {
+        raw: "---\ntitle: Secret\n---\n# Notes\n\n![A & B](img.png)\n\n[Guide](https://example.org) with `x=y`\n\n```go\nignored\n```\n\n/info ignored\n\nhttps://example.org",
+        body: "<p>widget</p>"
+    }
+    assert description_text(Config {}, "Demo", page, Map.new()) == "Notes A & B Guide with x=y"
+}
+
+test "description preserves Goldmark text boundaries" {
+    let page = Page { raw: "#tag\n\nIt's `a` `b` on 2025-02-01 today.\n\nRead [[Two Words]]" }
+    assert description_text(Config {}, "Demo", page, Map.new()) == "It s a  b on today . Read Two Words"
+}
+
+test "description counts the first separator before trimming and respects UTF-8" {
+    let prefix = std.text.repeat("x",198)
+    let page = Page { raw: "${prefix}éabc" }
+    assert description_text(Config {}, "Demo", page, Map.new()) == prefix
+    page.raw = "${prefix}xyz"
+    assert description_text(Config {}, "Demo", page, Map.new()) == "${prefix}x"
+}
+
+test "description separates linked pages from adjacent punctuation" {
+    let garden = Map.new<str,Page>()
+    garden.insert("docs/Notes",Page {})
+    let page = Page { raw: "See Notes, then continue" }
+    assert description_text(Config {}, "Demo", page, garden) == "See Notes , then continue"
+    assert description_text(Config { disabled:["autolink-pages"] }, "Demo", page, garden) == page.raw
+}

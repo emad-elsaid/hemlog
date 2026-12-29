@@ -1,0 +1,490 @@
+diff --git a/each.go b/each.go
+index 15f972e..be31733 100644
+--- a/each.go
++++ b/each.go
+@@ -1,11 +1,13 @@
+ package xlog
+ 
+ import (
++	"cmp"
+ 	"context"
+ 	"log/slog"
+ 	"reflect"
+ 	"regexp"
+ 	"runtime"
++	"slices"
+ 	"sync"
+ 
+ 	"golang.org/x/sync/errgroup"
+@@ -41,9 +43,12 @@ var (
+ 	pagesMutex sync.RWMutex
+ )
+ 
+-// Pages returns all pages in the xlog directory. The result is cached and the cache
+-// is populated on first call. To invalidate the cache, use InvalidatePagesCache.
++// Pages returns a sortable copy of all pages.
+ func Pages(ctx context.Context) []Page {
++	return slices.Clone(cachedPages(ctx))
++}
++
++func cachedPages(ctx context.Context) []Page {
+ 	pagesMutex.RLock()
+ 	cached := pages
+ 	pagesMutex.RUnlock()
+@@ -61,18 +66,7 @@ func Pages(ctx context.Context) []Page {
+ // EachPage iterates on all available pages. many extensions
+ // uses it to get all pages and maybe parse them and extract needed information.
+ func EachPage(ctx context.Context, f func(Page)) {
+-	pagesMutex.RLock()
+-	cached := pages
+-	pagesMutex.RUnlock()
+-
+-	if cached == nil {
+-		populatePagesCache(ctx)
+-		pagesMutex.RLock()
+-		cached = pages
+-		pagesMutex.RUnlock()
+-	}
+-
+-	for _, p := range cached {
++	for _, p := range cachedPages(ctx) {
+ 		select {
+ 		case <-ctx.Done():
+ 			return
+@@ -84,61 +78,29 @@ func EachPage(ctx context.Context, f func(Page)) {
+ 
+ var concurrency = runtime.NumCPU() * 4
+ 
+-// MapPage Similar to EachPage but iterates concurrently and accumulates
+-// returns in a slice.
++// MapPage evaluates f concurrently and returns non-nil results in iteration order.
+ func MapPage[T any](ctx context.Context, f func(Page) T) []T {
+-	pagesMutex.RLock()
+-	cached := pages
+-	pagesMutex.RUnlock()
+-
+-	if cached == nil {
+-		populatePagesCache(ctx)
+-		pagesMutex.RLock()
+-		cached = pages
+-		pagesMutex.RUnlock()
+-	}
+-
+-	grp, ctx := errgroup.WithContext(ctx)
++	cached := cachedPages(ctx)
++	output := make([]T, len(cached))
++	var grp errgroup.Group
+ 	grp.SetLimit(concurrency)
+ 
+-	// Buffer must be large enough to hold all results to prevent deadlock
+-	// when number of pages exceeds concurrency limit
+-	ch := make(chan T, len(cached))
+-
+-Loop:
+-	for _, p := range cached {
+-		select {
+-		case <-ctx.Done():
+-			break Loop
+-		default:
+-			grp.Go(func() (err error) {
+-				val := f(p)
+-				if isNil(val) {
+-					return
+-				}
+-
+-				ch <- val
+-
+-				return
+-			})
++	n := 0
++	for i, p := range cached {
++		if ctx.Err() != nil {
++			break
+ 		}
++		grp.Go(func() error {
++			output[i] = f(p)
++			return nil
++		})
++		n++
+ 	}
+ 
+-	// Close channel after all workers complete
+-	go func() {
+-		if err := grp.Wait(); err != nil {
+-			slog.Error("Error during parallel page iteration", "error", err)
+-		}
+-		close(ch)
+-	}()
+-
+-	// Collect results in main goroutine - eliminates race condition
+-	output := make([]T, 0, len(cached))
+-	for v := range ch {
+-		output = append(output, v)
++	if err := grp.Wait(); err != nil {
++		slog.Error("Error during parallel page iteration", "error", err)
+ 	}
+-
+-	return output
++	return slices.DeleteFunc(output[:n], isNil[T])
+ }
+ 
+ // From https://stackoverflow.com/a/77341451/22401486
+@@ -180,13 +142,16 @@ func populatePagesCache(ctx context.Context) {
+ 	sourcesMutex.RUnlock()
+ 
+ 	for _, s := range sourcesSnapshot {
+-		select {
+-		case <-ctx.Done():
+-			return
+-		default:
+-			s.Each(ctx, func(p Page) {
+-				pages = append(pages, p)
+-			})
++		if ctx.Err() != nil {
++			break
+ 		}
++		s.Each(ctx, func(p Page) {
++			pages = append(pages, p)
++		})
++	}
++	if Config.Build != "" {
++		slices.SortStableFunc(pages, func(a, b Page) int {
++			return cmp.Compare(a.Name(), b.Name())
++		})
+ 	}
+ }
+diff --git a/each_test.go b/each_test.go
+index f854e8e..486b657 100644
+--- a/each_test.go
++++ b/each_test.go
+@@ -134,6 +134,9 @@ func TestPages_WithCache(t *testing.T) {
+ }
+ 
+ func TestPages_PopulatesCache(t *testing.T) {
++	originalBuild := Config.Build
++	defer func() { Config.Build = originalBuild }()
++	Config.Build = ""
+ 	// Save original and restore
+ 	originalPages := pages
+ 	originalSources := sources
+@@ -149,18 +152,23 @@ func TestPages_PopulatesCache(t *testing.T) {
+ 	sources = []PageSource{
+ 		&mockPageSource{
+ 			eachFunc: func(ctx context.Context, fn func(Page)) {
+-				fn(&mockPage{name: "source1"})
+ 				fn(&mockPage{name: "source2"})
++				fn(&mockPage{name: "source1"})
+ 			},
+ 		},
+ 	}
+ 
+ 	ctx := context.Background()
++	assert.Equal(t, "source2", Pages(ctx)[0].Name())
++	Config.Build = "."
++	pages = nil
+ 	result := Pages(ctx)
+ 
+ 	assert.Equal(t, 2, len(result), "Should populate cache from sources")
+ 	assert.Equal(t, "source1", result[0].Name())
+ 	assert.Equal(t, "source2", result[1].Name())
++	result[0], result[1] = result[1], result[0]
++	assert.Equal(t, "source1", Pages(ctx)[0].Name())
+ }
+ 
+ func TestEachPage_WithCache(t *testing.T) {
+@@ -250,11 +258,7 @@ func TestMapPage_BasicUsage(t *testing.T) {
+ 		return p.Name()
+ 	})
+ 
+-	assert.Equal(t, 3, len(result))
+-	// Order may vary due to concurrency, so check containment
+-	assert.Contains(t, result, page1Name)
+-	assert.Contains(t, result, page2Name)
+-	assert.Contains(t, result, page3Name)
++	assert.Equal(t, []string{page1Name, page2Name, page3Name}, result)
+ }
+ 
+ func TestMapPage_FiltersNil(t *testing.T) {
+@@ -304,9 +308,7 @@ func TestMapPage_ContextCancellation(t *testing.T) {
+ 		return p.Name()
+ 	})
+ 
+-	// Should return early due to cancelled context
+-	// May process a few before cancellation kicks in
+-	assert.LessOrEqual(t, len(result), 50)
++	assert.Empty(t, result)
+ }
+ 
+ func TestMapPage_ConcurrentExecution(t *testing.T) {
+diff --git a/extensions/autolink_pages/autolink_pages.go b/extensions/autolink_pages/autolink_pages.go
+index cf84ff2..da12a43 100644
+--- a/extensions/autolink_pages/autolink_pages.go
++++ b/extensions/autolink_pages/autolink_pages.go
+@@ -45,7 +45,7 @@ func UpdatePagesList(xlog.Page) (err error) {
+ 			normalizedName: path.Base(strings.ToLower(p.Name())),
+ 		}
+ 	})
+-	sort.Sort(fileInfoByNameLength(ps))
++	sort.Stable(fileInfoByNameLength(ps))
+ 	autolinkPages = ps
+ 	return
+ }
+diff --git a/extensions/date/handlers.go b/extensions/date/handlers.go
+index be45fb3..1c4ba71 100644
+--- a/extensions/date/handlers.go
++++ b/extensions/date/handlers.go
+@@ -2,6 +2,7 @@ package date
+ 
+ import (
+ 	"embed"
++	"maps"
+ 	"slices"
+ 	"time"
+ 
+@@ -107,7 +108,8 @@ func organizeCalendar(pairs []pair) []Year {
+ 		var yearData Year
+ 		yearData.Year = year
+ 
+-		for month, pairs := range months {
++		for _, month := range slices.Sorted(maps.Keys(months)) {
++			pairs := months[month]
+ 			var monthData Month
+ 			monthData.Name = month.String()
+ 
+@@ -139,8 +141,8 @@ func organizeCalendar(pairs []pair) []Year {
+ 					}
+ 				}
+ 				// Convert map back to slice
+-				for _, page := range pageMap {
+-					days[dayOffset][weekday].Pages = append(days[dayOffset][weekday].Pages, page)
++				for _, name := range slices.Sorted(maps.Keys(pageMap)) {
++					days[dayOffset][weekday].Pages = append(days[dayOffset][weekday].Pages, pageMap[name])
+ 				}
+ 				currentDay = currentDay.AddDate(0, 0, 1)
+ 			}
+diff --git a/extensions/livecodes/livecodes.go b/extensions/livecodes/livecodes.go
+index 01e230e..943f63b 100644
+--- a/extensions/livecodes/livecodes.go
++++ b/extensions/livecodes/livecodes.go
+@@ -6,8 +6,9 @@ import (
+ 	"html"
+ 	"html/template"
+ 	"io/fs"
++	"maps"
++	"slices"
+ 	"strings"
+-	"sync/atomic"
+ 
+ 	"github.com/emad-elsaid/xlog"
+ 	"github.com/emad-elsaid/xlog/markdown"
+@@ -74,6 +75,7 @@ var KindLiveCodesBlock = ast.NewNodeKind("LiveCodesBlock")
+ // LiveCodesBlock represents a code block that should be rendered as a LiveCodes playground.
+ type LiveCodesBlock struct {
+ 	ast.FencedCodeBlock
++	first    bool
+ 	language string
+ 	params   map[string]string // Meta parameters (height, console, theme, etc.)
+ }
+@@ -118,7 +120,7 @@ func (t transformLiveCodesBlocks) Transform(doc *ast.Document, reader text.Reade
+ 		return ast.WalkContinue, nil
+ 	})
+ 
+-	for _, b := range blocks {
++	for i, b := range blocks {
+ 		var infoString string
+ 		if b.Info != nil {
+ 			infoString = string(b.Info.Segment.Value(source))
+@@ -148,6 +150,7 @@ func (t transformLiveCodesBlocks) Transform(doc *ast.Document, reader text.Reade
+ 
+ 		replacement := LiveCodesBlock{
+ 			FencedCodeBlock: *b,
++			first:           i == 0,
+ 			language:        actualLang,
+ 			params:          params,
+ 		}
+@@ -158,11 +161,7 @@ func (t transformLiveCodesBlocks) Transform(doc *ast.Document, reader text.Reade
+ }
+ 
+ // liveCodesRenderer renders LiveCodes blocks.
+-type liveCodesRenderer struct {
+-	scriptEmitted bool
+-}
+-
+-var playgroundCounter uint64
++type liveCodesRenderer struct{}
+ 
+ func (r *liveCodesRenderer) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
+ 	reg.Register(KindLiveCodesBlock, r.render)
+@@ -185,28 +184,23 @@ func (r *liveCodesRenderer) render(w util.BufWriter, source []byte, n ast.Node,
+ 		content += string(line.Value(source))
+ 	}
+ 
+-	// Generate a unique ID for this playground
+-	id := atomic.AddUint64(&playgroundCounter, 1)
+-	playgroundID := fmt.Sprintf("livecodes-%d", id)
+-
+ 	// Build data attributes from parameters
+ 	dataAttrs := ""
+-	for key, value := range node.params {
+-		dataAttrs += fmt.Sprintf(` data-%s="%s"`, html.EscapeString(key), html.EscapeString(value))
++	for _, key := range slices.Sorted(maps.Keys(node.params)) {
++		dataAttrs += fmt.Sprintf(` data-%s="%s"`, html.EscapeString(key), html.EscapeString(node.params[key]))
+ 	}
+ 
+ 	// Create the playground container with the code embedded
+-	htmlStr := fmt.Sprintf(`<div class="livecodes-playground" data-lang="%s" id="%s"%s>
++	htmlStr := fmt.Sprintf(`<div class="livecodes-playground" data-lang="%s"%s>
+ <pre style="display:none;"><code>%s</code></pre>
+ <div class="livecodes-loading">Loading playground...</div>
+ </div>
+-`, html.EscapeString(node.language), html.EscapeString(playgroundID), dataAttrs, html.EscapeString(content))
++`, html.EscapeString(node.language), dataAttrs, html.EscapeString(content))
+ 
+-	// Only emit the script once per page
++	// Emit once per Markdown document, including embedded documents.
+ 	output := htmlStr
+-	if !r.scriptEmitted {
++	if node.first {
+ 		output = htmlStr + script
+-		r.scriptEmitted = true
+ 	}
+ 
+ 	// #nosec G203 - Content is escaped via html.EscapeString
+diff --git a/extensions/livecodes/livecodes_test.go b/extensions/livecodes/livecodes_test.go
+index e082d3a..5e61726 100644
+--- a/extensions/livecodes/livecodes_test.go
++++ b/extensions/livecodes/livecodes_test.go
+@@ -264,6 +264,17 @@ Another live:
+ 
+ 	result := buf.String()
+ 
++	buf.Reset()
++	if err := md.Convert([]byte(input), &buf); err != nil {
++		t.Fatal(err)
++	}
++	if result != buf.String() || strings.Count(result, `import "/js/livecodes.umd.js"`) != 1 {
++		t.Error("expected repeatable output and one library import per document")
++	}
++	if strings.Contains(result, `id="livecodes-`) {
++		t.Error("playground IDs would collide when embedding the document twice")
++	}
++
+ 	// Should have exactly 2 LiveCodes playground divs (the word appears multiple times due to script)
+ 	liveCodesCount := strings.Count(result, `class="livecodes-playground"`)
+ 	if liveCodesCount != 2 {
+diff --git a/extensions/livecodes/script.html b/extensions/livecodes/script.html
+index 20f26f1..830e952 100644
+--- a/extensions/livecodes/script.html
++++ b/extensions/livecodes/script.html
+@@ -1,13 +1,8 @@
+-<script src="/js/livecodes.umd.js"></script>
+-<script>
+-  // Initialize LiveCodes playgrounds when DOM is ready
+-  if (document.readyState === 'loading') {
+-    document.addEventListener('DOMContentLoaded', initLiveCodesPlaygrounds);
+-  } else {
+-    // DOM already loaded, run immediately
+-    initLiveCodesPlaygrounds();
+-  }
+-  
++<script type="module">
++  import "/js/livecodes.umd.js";
++
++  initLiveCodesPlaygrounds();
++
+   async function initLiveCodesPlaygrounds() {
+     if (typeof livecodes === 'undefined') {
+       console.error('LiveCodes library not loaded');
+@@ -29,8 +24,9 @@
+     
+     for (const container of playgrounds) {
+       const lang = container.dataset.lang;
+-      const codeElement = container.querySelector('pre code');
+-      const code = codeElement ? codeElement.textContent : '';
++      const codeElement = container.querySelector(':scope > pre > code');
++      if (!codeElement) continue;
++      const code = codeElement.textContent;
+       
+       // Extract meta parameters from data attributes
+       const params = {};
+diff --git a/extensions/photos/photos.go b/extensions/photos/photos.go
+index ab11974..8c6c5b6 100644
+--- a/extensions/photos/photos.go
++++ b/extensions/photos/photos.go
+@@ -184,7 +184,10 @@ func photosShortcode(tpl string) func(xlog.Markdown) template.HTML {
+ 		}
+ 
+ 		slices.SortFunc(photos, func(i, j *Photo) int {
+-			return j.Time.Compare(i.Time)
++			if order := j.Time.Compare(i.Time); order != 0 || xlog.Config.Build == "" {
++				return order
++			}
++			return strings.Compare(i.Original, j.Original)
+ 		})
+ 
+ 		return xlog.Partial(tpl, xlog.Locals{
+diff --git a/handlers.go b/handlers.go
+index e0cd1f8..d9c2a79 100644
+--- a/handlers.go
++++ b/handlers.go
+@@ -9,7 +9,6 @@ import (
+ 	"runtime"
+ 	"time"
+ 
+-	csrf "filippo.io/csrf/gorilla"
+ 	"gitlab.com/greyxor/slogor"
+ )
+ 
+@@ -193,8 +192,9 @@ func getPageHandler(r Request) Output {
+ 		}
+ 	}
+ 
+-	return Render("page", Locals{
+-		keyPage: page,
+-		"csrf":  csrf.Token(r), //nolint:staticcheck // Deprecated but needed for template compatibility
+-	})
++	locals := Locals{keyPage: page}
++	if Config.Build == "" {
++		locals["csrf"] = CSRF(r)
++	}
++	return Render("page", locals)
+ }
+diff --git a/handlers_test.go b/handlers_test.go
+index b785aca..217cd7c 100644
+--- a/handlers_test.go
++++ b/handlers_test.go
+@@ -6,6 +6,7 @@ import (
+ 	"net/http/httptest"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 	"testing"
+ 
+ 	csrf "filippo.io/csrf/gorilla"
+@@ -61,6 +62,9 @@ func TestRootHandler(t *testing.T) {
+ }
+ 
+ func TestGetPageHandler_ExistingPage(t *testing.T) {
++	originalBuild := Config.Build
++	defer func() { Config.Build = originalBuild }()
++	Config.Build = ""
+ 	tempDir := t.TempDir()
+ 	origDir, _ := os.Getwd()
+ 	defer func() {
+@@ -113,6 +117,16 @@ func TestGetPageHandler_ExistingPage(t *testing.T) {
+ 	if w.Code != http.StatusOK && w.Code != 0 { // 0 means default/unset
+ 		t.Errorf("Expected status OK, got %d", w.Code)
+ 	}
++	if !strings.Contains(w.Body.String(), "X-CSRF-Token") {
++		t.Error("missing dynamic CSRF header")
++	}
++
++	Config.Build = tempDir
++	w = httptest.NewRecorder()
++	handler.ServeHTTP(w, req)
++	if !strings.Contains(w.Body.String(), "Test content") || strings.Contains(w.Body.String(), "X-CSRF-Token") {
++		t.Error("expected the static page without a CSRF header")
++	}
+ }
+ 
+ func TestGetPageHandler_NonExistentPage_ReadonlyMode(t *testing.T) {

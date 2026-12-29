@@ -1,0 +1,99 @@
+namespace hemlog
+
+test "shortcodes combine fenced and slash forms without interpreting ordinary code" {
+    provide { std.sys.Host } {
+        let source = "# Heading\n/alert **danger**\n~~~success\n/info nested\n~~~\n````md\n/alert literal\n```\n````\n/unknown text"
+        let out = shortcodes(Config {}, source, Map.new())?
+        assert out.starts_with("# Heading\n<hemlog-block>")
+        assert out.contains("message is-danger")
+        assert out.contains("<strong>danger</strong>")
+        assert out.contains("message is-success")
+        assert out.contains("message is-info")
+        assert out.contains("/alert literal")
+        assert out.contains("/unknown text")
+    }
+}
+
+test "block YAML handles quoted fields and escapes HTML and unsafe URLs" {
+    let hero = yaml_block("hero", "title: 'Hello: <world>'\nsize: large\nstyle: primary\nimage: javascript:bad")
+    assert hero.contains("Hello: &lt;world&gt;")
+    assert hero.contains("is-large is-primary")
+    assert !hero.contains("javascript:")
+    assert yaml_block("person", "name: Ada\nwebsite: 'javascript:bad'").contains("about:invalid")
+    assert yaml_block("book", "title: The Book\nauthor: A & B").contains("A &amp; B")
+    assert yaml_block("github-user", "name: alice").contains("https://github.com/alice.png")
+    assert yaml_block("hero", "title: [").contains("yaml:")
+}
+
+test "embeds recurse safely and tag grids order by recency then page name" {
+    provide { std.sys.Host } {
+        let garden = Map.new<str, Page>()
+        garden.insert("index", Page { tags: ["go"] })
+        garden.insert("B", Page { raw: "/embed B", tags: ["go"], modified: 3 })
+        garden.insert("A", Page { raw: "/warning embedded\n/embed B", tags: ["go"], modified: 3 })
+        garden.insert("C", Page { tags: ["go"], modified: 4 })
+        let out = shortcodes(Config {}, "/embed A\n/embed <bad>\n/hashtag-pages-grid #GO", garden)?
+        assert out.contains("message is-warning")
+        assert out.contains("Cannot embed: B")
+        assert out.contains("&lt;bad&gt;")
+        assert out.contains("grid is-col-min-10")
+        assert !out.contains("/index\"")
+        assert out.find("/C\"")? < out.find("/A\"")?
+        assert out.find("/A\"")? < out.find("/B\"")?
+    }
+}
+
+test "math and diagram syntax escape HTML, protect code and load scripts once" {
+    provide { std.sys.Host } {
+        let source = "Math $$x_i * y < z$$ and `$$x$$`\n$$$$\na & b\n$$$$\n```mermaid\nA-->B</pre>\n```\n```js livecodes height=4em\n</code>\n```\n```html livecodes\n<b>\n```"
+        let out = shortcodes(Config {}, source, Map.new())?
+        assert out.contains("<span>\\(x_i * y &lt; z\\)</span>")
+        assert out.contains("`$$x$$`")
+        assert out.contains("\\[a &amp; b")
+        assert out.contains("tex-chtml-full.js")
+        assert out.contains("&lt;/pre&gt;")
+        assert out.contains("&lt;/code&gt;")
+        assert out.contains("data-height=\"4em\"")
+        assert out.contains("livecodes-2")
+        assert std.text.count(out, "livecodes.umd.js") == 1
+    }
+}
+
+test "github issues escape titles and validate links without making requests" {
+    let out = issue_list("query", """
+        {"items":[{"user":{"avatar_url":"https://example.com/p.png"},"title":"<img>","html_url":"javascript:bad"}]}
+        """)?
+    assert out.contains("&lt;img&gt;")
+    assert !out.contains("javascript:")
+    assert issue_list("<q>", "{\"items\":[]}")? == "No results for query: &lt;q&gt;"
+}
+
+test "disabled shortcodes leave markdown intact and authored markers cannot inject blocks" {
+    provide { std.sys.Host } {
+        let c = Config { disabled: ["shortcode"] }
+        let source = "/alert hello\n```book\ntitle: example\n```"
+        assert shortcodes(c, source, Map.new())? == source
+        let literal = shortcodes(Config {}, "<hemlog-block>untrusted</hemlog-block>", Map.new())?
+        assert !literal.contains("<hemlog-block>")
+    }
+}
+
+test "book placeholder preserves XLog whitespace and URL escaping" {
+    provide { std.sys.Host } {
+        let source = "```book\ntitle: Ada's C++\nauthor: A & B\nimage: /cover.jpg\n```"
+        let expected = """
+            <hemlog-block><div class="book">
+              <div class="cover">
+                <img alt="Ada&#39;s C&#43;&#43;" src="/cover.jpg"/>
+              </div>
+              <a class="effect" href="/Ada%27s%20C&#43;&#43;"></a>
+              <div class="meta">
+                <div class="title">Ada&#39;s C&#43;&#43;</div>
+                <div class="author">A &amp; B</div>
+              </div>
+            </div>
+            </hemlog-block>
+            """
+        assert shortcodes(Config {}, source, Map.new())? == "$expected\n"
+    }
+}

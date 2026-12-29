@@ -1,0 +1,42 @@
+namespace hemlog
+
+priv fn date_month(token: str, numeric: bool) -> Option<u8> {
+    if numeric && token.len() <= 2 {
+        return .Some(std.num.parse_u8(token) ?? return .None)
+    }
+    let month: u8 = 1
+    while month <= 12 {
+        let m = std.time.Month(month)
+        let label = if token.len() == 3 { std.time.month_short(m) } else { std.time.month_long(m) }
+        if std.text.eq_ignore_ascii_case(token, label) { return .Some(month) }
+        month += 1
+    }
+    .None
+}
+
+priv fn date_at(text: str, pos: u64, mut p: Page) -> Option<(u64, str)> {
+    let a = std.text.skip_bytes(text, pos, std.text.is_ascii_alnum)
+    if a == pos || a >= text.len() || a-pos > 9 { return .None }
+    let sep = text.byte(a)
+    if sep != '-' && sep != '/' && sep != '\\' { return .None }
+    let b = std.text.skip_bytes(text, a+1, std.text.is_ascii_alnum)
+    if b == a+1 || b >= text.len() || text.byte(b) != sep || b-a > 10 { return .None }
+    let end = std.text.skip_bytes(text, b+1, std.text.is_ascii_alnum)
+    if end < text.len() && text.byte(end) >= 128 && text.is_char_boundary(end) {
+        if std.text.is_alphanumeric(std.text.decode_char(text, end).c) { return .None }
+    }
+    let year_first = a-pos == 4 && std.text.is_ascii_digit(text.byte(pos))
+    let month_first = std.text.is_ascii_alpha(text.byte(pos))
+    let year = if year_first { text[pos..a] } else { text[b+1..end] }
+    let m = if month_first { text[pos..a] } else { text[a+1..b] }
+    let d = if year_first { text[b+1..end] } else if month_first { text[a+1..b] } else { text[pos..a] }
+    if year.len() != 4 || d.len() > 2 { return .None }
+    let y = std.num.parse_i32(year) ?? return .None
+    let .Some(month) = date_month(m, year_first && sep == '-') else { return .None }
+    let day = std.num.parse_u8(d) ?? return .None
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let date = std.time.date(y, month, day) ?? return .None
+    remember(mut p.dates, std.time.format_date(date))
+    let html = " <a href=\"/+/date/$day-$month-$year\" class=\"tag\"><span class=\"icon\"><i class=\"fa-regular fa-clock\"></i></span><span>$day ${std.time.month_long(month)} $year<span></a> "
+    .Some((end, move html))
+}

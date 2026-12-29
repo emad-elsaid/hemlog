@@ -1,0 +1,325 @@
+namespace hemlog
+
+priv fn shell_text(s: str) -> str {
+    html.escape_attr(s).replace("&quot;", "&#34;").replace("+", "&#43;")
+}
+
+priv fn shell_js(s: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 32 && b != '\\' && b != '"' && b != '\'' && b != '<' && b != '>' && b != '&' && b != '=' { continue }
+        out.push(s[start..i])
+        if b == '\\' || b == '"' || b == '\'' {
+            out.push("\\")
+            out.push(s[i..i+1])
+        } else {
+            out.push("\\u")
+            std.text.push_hex_u64_upper(mut out, b.to_u64(), 4)
+        }
+        start = i + 1
+    }
+    out.push(s[start..s.len()])
+    move out
+}
+
+priv fn shell_base(name: str) -> str {
+    let at = std.text.rfind(name, "/") ?? return name.clone()
+    name[at+1..name.len()].clone()
+}
+
+priv fn shell_nav_item(path: str, icon: str, label: str) -> str {
+    let glyph = if icon.starts_with("fa") { "<i class=\"${shell_text(icon)}\"></i>" } else { " ${shell_text(icon)}" }
+    """
+    <a href="/${shell_text(path)}"  class="navbar-item icon-text">
+            \n        <span class="icon">
+              $glyph \n        </span>
+            \n        <span>${shell_text(label)}</span>
+          </a>
+    """
+}
+
+priv fn shell_nav(c: Config, garden: Map<str, Page>) -> str {
+    let links = ""
+    if c.enabled("date") { links.push(shell_nav_item("+/calendar", "fa-regular fa-calendar-days", "Calendar")) }
+    if c.enabled("recent") { links.push(shell_nav_item("+/recent", "fa-solid fa-clock-rotate-left", "Recent")) }
+    if c.enabled("rss") { links.push(shell_nav_item("+/feed.rss", "fa-solid fa-rss", "RSS")) }
+    if c.enabled("hashtags") { links.push(shell_nav_item("+/tags", "fa-solid fa-tags", "Hashtags")) }
+    if c.enabled("star") {
+        for star in c.stars {
+            let icon = "fa-solid fa-star"
+            if garden.get_view(star) is .Some(p) {
+                if p.emoji != "" { icon = p.emoji.clone() }
+            }
+            links.push(shell_nav_item(star, icon, shell_base(star)))
+        }
+    }
+    """
+    <nav class="navbar mb-5 pt-5" role="navigation" aria-label="main navigation">
+      <div class="container is-max-desktop px-3" dir="auto">
+      <div class="navbar-brand">
+        <a class="icon-text navbar-item" href="/">
+          <span class="icon is-large"><img alt="logo" src="/public/logo.png"/></span>
+          <span class="has-text-weight-bold">${shell_text(c.site)}</span>
+        </a>
+
+        <a role="button"
+           class="navbar-burger"
+           aria-label="menu"
+           aria-expanded="false"
+           onclick="this.classList.toggle('is-active');document.getElementById('navbarMenu').classList.toggle('is-active')">
+          <span aria-hidden="true"></span>
+          <span aria-hidden="true"></span>
+          <span aria-hidden="true"></span>
+          <span aria-hidden="true"></span>
+        </a>
+      </div>
+
+      <div id="navbarMenu" class="navbar-menu">
+        <div class="navbar-start">$links
+        </div>
+
+        <div class="navbar-end">
+          <div class="navbar-item"></div>
+        </div>
+      </div>
+      </div>
+    </nav>
+    """
+}
+
+priv fn shell_head(c: Config, name: str, page: Page) -> str {
+    let out = ""
+    if c.enabled("rss") {
+        out.push("<link href=\"/+/feed.rss\" rel=\"alternate\" title=\"${shell_js(c.site)}\" type=\"application/rss+xml\">")
+    }
+    if c.enabled("blocks") { out.push("<link rel=\"stylesheet\" href=\"/public/blocks.css\">") }
+    if c.enabled("activitypub") {
+        let domain = c.flags.get("activitypub.domain") ?? ""
+        let user = c.flags.get("activitypub.username") ?? ""
+        if domain != "" && user != "" {
+            out.push("<link href='https://$domain/+/activitypub/@$user' rel='alternate' type='application/activity+json'>")
+        }
+    }
+    if c.enabled("custom-widget") { out.push(c.head) }
+    if c.enabled("manifest") { out.push("<link rel=\"manifest\" href=\"/manifest.json\">") }
+    if c.enabled("opengraph") { out.push(meta_tags(c, name, page)) }
+    move out
+}
+
+priv fn shell_favicon(emoji: str) -> str {
+    """
+    <script>
+     \n function setEmojiAsFavicon(emoji) {
+         \n     document.title = document.title.replace(/^[\\p{Emoji}\\s]+/u, '').trim();
+
+         \n     const canvas = document.createElement('canvas');
+         canvas.width = 16;
+         canvas.height = 16;
+         const ctx = canvas.getContext('2d');
+
+         \n     ctx.font = '16px serif';
+         ctx.textAlign = 'center';
+         ctx.textBaseline = 'middle';
+         ctx.fillText(emoji, 8, 10);
+
+         \n     const link = document.querySelector("link[rel~='icon']") || document.createElement('link');
+         link.type = 'image/x-icon';
+         link.rel = 'shortcut icon';
+         link.href = canvas.toDataURL();
+
+         \n     if (!document.querySelector("link[rel~='icon']")) {
+             document.head.appendChild(link);
+         }
+     }
+
+     setEmojiAsFavicon('${shell_js(emoji)}')
+    </script>\n
+    """
+}
+
+priv fn shell_header(c: Config, name: str, page: Page, garden: Map<str, Page>) -> str {
+    let theme = if c.theme == "" { "" } else { "data-theme=\"${shell_text(c.theme)}\"" }
+    let title = ""
+    let heading = ""
+    let favicon = ""
+    if name != c.index {
+        let emoji = page.emoji
+        if emoji != "" { favicon = shell_favicon(emoji) }
+        let label = shell_text(page.props.get("title") ?? name.clone())
+        title = "$emoji\n         $label \n        |\n      "
+        let caption = ""
+        if page.props.contains("title") {
+            caption = "$emoji\n            $label"
+        } else {
+            let dir = std.path.parent(name) ?? ""
+            let subtitle = if dir == "" || dir == "." { "" } else { "<p class=\"subtitle\">${shell_text(dir)}</p>" }
+            caption = "\n            $subtitle$emoji ${shell_text(shell_base(name))}"
+        }
+        heading = "<div dir=\"auto\" class=\"title is-1 has-text-weight-bold\" style=\"view-transition-name: page-title;\">\n          $caption\n          </div>"
+    }
+    """
+    <!DOCTYPE html>
+    <html lang="en"  $theme>
+      <head>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta http-equiv="Content-Type" content="text/html;charset=utf-8">
+        <link rel="icon" href="/public/logo.png">
+        <link rel="stylesheet" href="/public/style.css">
+        <title>
+          $title${shell_text(c.site)}
+        </title> ${shell_head(c, name, page)} $favicon</head>
+      <body>
+    ${shell_nav(c, garden)}
+    <div class="container is-max-desktop px-3 pb-5" dir="auto">$heading<div class="content pb-5">
+    """
+}
+
+priv fn shell_footer() -> str {
+    """
+
+          </div>
+        </div>
+
+        <script src="/public/htmx.min.js" defer></script>
+      </body>
+    </html>\n
+    """
+}
+
+priv fn shell_properties(page: Page, edited: str) -> str {
+    let keys = page.props.keys_view().to_vec()
+    if !page.props.contains("modified") { keys.push("modified") }
+    keys.sort()
+    let rows = ""
+    for key in keys {
+        let icon = if page.props.contains(key) { "fa-table-list" } else { "fa-clock" }
+        let value = if (try page.props.get(key)) is .Ok(v) { shell_text(v) } else { shell_text(edited) }
+        rows.push("""
+
+                <tr>
+                  <th class="is-capitalized">
+                    <span class="icon"><i class="fa-solid $icon"></i></span>
+                    ${shell_text(key)}
+                  </th>
+                  <td>$value</td>
+                </tr>
+        """)
+        rows.push("\n        ")
+    }
+    """
+    <div class="modal" id="properties-dialog">
+      <div class="modal-background"></div>
+      <div class="modal-card">
+
+        <header class="modal-card-head">
+          <div class="modal-card-title">Page Properties</div>
+          <button class="delete" aria-label="close" onclick="document.getElementById('properties-dialog').classList.remove('is-active')"></button>
+        </header>
+
+        <section class="modal-card-body">
+          <table class="table is-hoverable is-striped is-fullwidth">
+            $rows
+          </table>
+        </section>
+      </div>
+    </div>
+    """
+}
+
+priv fn shell_github(c: Config, name: str) -> str {
+    if c.github == "" || !c.enabled("github") { return "" }
+    """
+    <div class="dropdown is-right is-hoverable">
+            <div class="dropdown-trigger">
+              <button class="button is-small" aria-haspopup="true" aria-controls="dropdown-menu">
+                <span class="icon">
+                  <i class="fa-solid fa-ellipsis"></i>
+                </span>
+              </button>
+            </div>
+            <div class="dropdown-menu" id="dropdown-menu" role="menu">
+              <div class="dropdown-content"><a href="${shell_text(c.github)}/${shell_text(name)}.md"  class="dropdown-item">
+                  <span class="icon"><i class="fa-brands fa-github"></i></span>
+                  <span>Edit on Github</span>
+                </a></div>
+            </div>
+          </div>
+    """
+}
+
+priv fn shell_toolbar(c: Config, name: str, page: Page) -> str {
+    let edited = date_label(page.modified)
+    """
+    ${shell_properties(page, edited)}<div class="columns content is-mobile">
+
+      <div class="column">
+        \n    <span class="icon-text">
+          <span class="icon"> <i class="fa-solid fa-clock"></i> </span>
+          <span>Edited: $edited</span>
+        </span>
+        \n  </div>
+
+      <div class="column is-narrow">
+        <div class="buttons"><a class="button is-small" href="#" onclick="document.getElementById('properties-dialog').classList.add('is-active')" title="Page properties">
+            <span class="icon">
+              <i class="fa-solid fa-info"></i>
+            </span>
+          </a>${shell_github(c, name)}</div>
+      </div>
+
+    </div>
+
+    <div class="view" style="view-transition-name: page-content;" >
+    """
+}
+
+priv fn static_page(c: Config, name: str, page: Page, body: str, garden: Map<str, Page>) -> str {
+    let out = shell_header(c, name, page, garden)
+    out.push(shell_toolbar(c, name, page))
+    out.push(body)
+    out.push("""
+    </div>
+
+    <script>
+     document.querySelectorAll('.view table').forEach(t => {
+         t.classList.add('table', 'is-bordered', 'is-striped', 'is-hoverable', 'is-fullwidth')
+     })
+    </script>\n\n\n
+    """)
+    out.push(shell_footer())
+    move out
+}
+
+priv fn shell_list_name(name: str) -> str {
+    match name {
+        "+/recent" => "Recent"
+        "+/tags" => "Hashtags"
+        "+/calendar" => "Calendar"
+        "+/search" => "Create"
+        "+/photos" => "Photos"
+        _ => {
+            if name.starts_with("+/tag/") { return "#${name[6..name.len()]}" }
+            if name.starts_with("+/date/") {
+                let parts = name[7..name.len()].clone().split("-")
+                if parts.len() == 3 {
+                    let day = std.num.parse_u64(parts[0]) ?? return name.clone()
+                    let month = std.num.parse_u8(parts[1]) ?? return name.clone()
+                    if month >= 1 && month <= 12 {
+                        return "$day ${std.time.month_long(month)} ${parts[2]}"
+                    }
+                }
+            }
+            name.clone()
+        }
+    }
+}
+
+priv fn static_list(c: Config, name: str, body: str, garden: Map<str, Page>) -> str {
+    let title = shell_list_name(name)
+    let out = shell_header(c, title, Page { title: title.clone() }, garden)
+    out.push(body)
+    out.push(shell_footer())
+    move out
+}

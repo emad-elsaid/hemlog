@@ -1,0 +1,247 @@
+namespace hemlog
+
+priv fn slug(label:str, mut ids:std.Set<str>) -> str {
+    let base = ""
+    for b in std.bytes.of_str(label.trim()) {
+        if std.text.is_ascii_alnum(b) { base.push(std.text.from_scalar(std.text.ascii_lower(b).to_u32())) }
+        else if b == '-' || b == '_' || std.text.is_ascii_space(b) { base.push("-") }
+    }
+    if base == "" { base = "heading" }
+    let id = base.clone()
+    let n: u64 = 0
+    while ids.contains(id) {
+        n += 1
+        id = "$base-$n"
+    }
+    let _ = ids.insert(id.clone())
+    move id
+}
+
+priv fn remember(mut links:Vec<str>, key:str) {
+    if !links.contains(key) { links.push(key.clone()) }
+}
+
+priv fn inline_text(c:Config, text:str, lookup:Map<u8,Vec<Mention>>, emoji:Map<str,Vec<str>>, mut p:Page, mut quotes:u64) -> str {
+    let i:u64 = 0
+    let start:u64 = 0
+    let out = ""
+    let lower = std.text.ascii_lower_str(text)
+    while i < text.len() {
+        let b = text.byte(i)
+        let pos = i
+        let value = ""
+        if b == '#' && (i == 0 || text.byte(i-1) != '&') && c.enabled("hashtags") {
+            i += 1
+            while i < text.len() && word(text.byte(i)) { i += 1 }
+            if i == pos+1 { continue }
+            let tag = text[pos+1..i].clone()
+            remember(mut p.tags,tag)
+            value = "<a href=\"/+/tag/$tag\" class=\"tag\"><span class=\"icon\"><i class=\"fa-solid fa-tag\"></i></span><span>$tag</span></a>"
+        } else if b == '[' && i+1 < text.len() && text.byte(i+1) == '[' && c.enabled("wikilink") {
+            i += 2
+            let end = text.find_from("]]",i) ?? continue
+            let parts = text[i..end].clone().split("|")
+            let key = parts[0].trim().replace(" ","_")
+            remember(mut p.links,key)
+            value = "<a href=\"/${feed_path(key,false)}\">${parts[parts.len()-1]}</a>"
+            i = end+2
+        } else if b == ':' {
+            i += 1
+            let end = text.find_from(":",i) ?? continue
+            if end-i > 64 { continue }
+            let key = text[i..end].clone()
+            let .Some(pair) = emoji.get_view(key) else { continue }
+            if pair.len() != 2 { continue }
+            if p.emoji == "" { p.emoji = pair[0].clone() }
+            value = pair[1].clone()
+            i = end+1
+        } else if word(b) && (i == 0 || std.text.is_ascii_space(text.byte(i-1)) || text.byte(i-1) == '(' || text.byte(i-1) == '"' || text.byte(i-1) == ';') {
+            if std.text.is_ascii_alnum(b) && c.enabled("date") {
+                if date_at(text,i,mut p) is .Some(pair) {
+                    let (end,markup) = pair
+                    if pos > start && text.byte(pos-1) == ' ' { pos -= 1 }
+                    value = move markup
+                    i = end
+                }
+            }
+            if value == "" && c.enabled("autolink-pages") && text.is_char_boundary(i) {
+                if lookup.get_view(std.text.ascii_lower(b)) is .Some(bucket) {
+                    for m in bucket {
+                        let end = i+m.key.len()
+                        if end > text.len() || !text.is_char_boundary(end) || (end < text.len() && std.text.is_ascii_alnum(text.byte(end))) { continue }
+                        if lower[i..end] != m.key { continue }
+                        remember(mut p.links,m.name)
+                        value = "<a href=\"/${feed_path(m.name,false)}\">${m.badge}${text[i..end]}</a>"
+                        i = end
+                        break
+                    }
+                }
+            }
+            if value == "" {
+                i += 1
+                continue
+            }
+        } else {
+            i += 1
+            continue
+        }
+        out.push(text[start..pos])
+        out.push(value)
+        start = i
+    }
+    out.push(text[start..text.len()])
+    typography(out,mut quotes)
+}
+
+priv fn typography(text:str, mut opened:u64) -> str {
+    let plain = text.replace("&#39;","'").replace("&#x27;","'")
+    let out = plain.replace("'","&rsquo;").replace("...","&hellip;").replace("---","&mdash;").replace("--","&ndash;")
+    if plain.ends_with("'") { out = "${out[0..out.len()-7]}'" }
+    if !out.contains("&quot;") { return move out }
+    let result = ""
+    let pos:u64 = 0
+    while pos < out.len() {
+        let i = out.find_from("&quot;",pos) ?? break
+        result.push(out[pos..i])
+        let opening = i == 0 || std.text.is_ascii_space(out.byte(i-1)) || out.byte(i-1) == '('
+        let next = i+6
+        let within_word = i > 0 && next < out.len() && std.text.is_alphanumeric(std.text.decode_char(out,out.floor_char_boundary(i-1)).c) && std.text.is_alphanumeric(std.text.decode_char(out,next).c)
+        if within_word { result.push("&quot;") }
+        else if opening && next < out.len() && (!std.text.is_ascii_space(out.byte(next)) || out[next..out.len()].starts_with(" <a href=\"/+/date/")) {
+            opened += 1
+            result.push("&ldquo;")
+        } else if opened > 0 && (!opening || out[0..i].ends_with("</a> ")) && !((out[0..i].ends_with("؟") || out[0..i].ends_with("-")) && out[i+6..out.len()].starts_with("،")) {
+            result.push("&rdquo;")
+            opened -= 1
+        } else { result.push("&quot;") }
+        pos = i+6
+    }
+    result.push(out[pos..out.len()])
+    move result
+}
+
+priv fn decorate(c:Config, text:str, lookup:Map<u8,Vec<Mention>>, emoji:Map<str,Vec<str>>, mut p:Page, mut ids:std.Set<str>) -> str {
+    let out = ""
+    let i:u64 = 0
+    let dir = if c.enabled("rtl") { " dir=\"auto\"" } else { "" }
+    let heading = ""
+    let link = false
+    let target_url = ""
+    let para = false
+    let quotes:u64 = 0
+    while i < text.len() {
+        if text.byte(i) != '<' {
+            let end = text.find_from("<",i) ?? text.len()
+            let raw = text[i..end].clone()
+            let part = if link {
+                if c.enabled("autolink") && raw == target_url && raw.len() > 30 && !p.raw.contains("[$raw](") { "${raw[0..raw.floor_char_boundary(30)]}…" }
+                else { typography(raw,mut quotes) }
+            } else { inline_text(c,raw,lookup,emoji,mut p,mut quotes) }
+            if para && raw.contains("\n") && !(raw.ends_with("\n") && (text[end..text.len()].starts_with("<ul>") || text[end..text.len()].starts_with("<ol") || text[end..text.len()].starts_with("<blockquote>") || text[end..text.len()].starts_with("<p>"))) {
+                part = part.replace("\n","<br>\n")
+            }
+            out.push(part)
+            i = end
+            continue
+        }
+        let stop = text.find_from(">",i) ?? break
+        let tag = text[i..stop+1].clone()
+        if tag == "<hemlog-inline>" {
+            let end = text.find_from("</hemlog-inline>",stop+1) ?? break
+            out.push(text[stop+1..end])
+            i = end+16
+            continue
+        }
+        if tag == "<div>" || tag.starts_with("<figure ") || tag.starts_with("<blockquote class=") {
+            let close = if tag.starts_with("<figure ") { "</figure>" } else if tag == "<div>" { "\n" } else { "&lt;/script>" }
+            let stop_at = text.find_from(close,stop+1) ?? text.len()
+            let end = std.num.min(stop_at+close.len(),text.len())
+            out.push(text[i..end].clone().replace("&lt;iframe ","<iframe ").replace("&lt;/iframe>","</iframe>").replace("&lt;script ","<script ").replace("&lt;/script>","</script>"))
+            i = end
+            continue
+        }
+        if tag == "<pre>" || tag == "<code>" || tag.starts_with("<script") || tag.starts_with("<style") {
+            let close = if tag == "<pre>" { "</pre>" } else if tag == "<code>" { "</code>" } else if tag.starts_with("<script") { "</script>" } else { "</style>" }
+            let end = text.find_from(close,stop) ?? text.len()
+            let next = std.num.min(end+close.len(),text.len())
+            out.push(text[i..next])
+            i = next
+            continue
+        }
+        i = stop+1
+        if tag == "<p>" || tag == "<li>" { para = true }
+        if tag == "</p>" || tag == "</li>" || tag == "<ul>" || tag.starts_with("<ol") || tag == "<blockquote>" { para = false }
+        if tag == "<ul>" || tag == "<ol>" || tag.starts_with("<ol start=") || tag == "<p>" || tag == "<blockquote>" {
+            out.push("${tag[0..tag.len()-1]}$dir>")
+        } else if tag.starts_with("<h") && tag.len() >= 4 && std.text.is_ascii_digit(tag.byte(2)) {
+            let end = text.find_from("</h",i) ?? i
+            heading = slug(html.decode_entities(text[i..end].clone().replace("<code>","").replace("</code>","")),mut ids)
+            out.push("<h${tag[2..3]} id=\"$heading\"$dir>")
+        } else if tag.starts_with("</h") && heading != "" {
+            if c.enabled("heading") { out.push(" <a class=\"show-on-parent-hover is-hidden has-text-grey\" href=\"#$heading\">¶</a>") }
+            heading = ""
+            out.push(tag)
+        } else {
+            if tag.starts_with("<a href=\"http://localhost:") {
+                let target = tag.split("\"")[1]
+                if text[i..text.len()].starts_with("$target</a>") {
+                    out.push(target)
+                    i += target.len()+4
+                    continue
+                }
+            }
+            if tag.starts_with("<a href=\"") {
+                link = true
+                let target = tag.split("\"")[1]
+                target_url = target.clone()
+                let decoded = ""
+                std.url.decode_segment(target,mut decoded) ?? ()
+                if !decoded.contains("://") { remember(mut p.links,std.text.trim_matches(decoded,"/")) }
+            }
+            if tag == "</a>" { link = false }
+            if tag.starts_with("<img src=\"") && p.image == "" {
+                let fields = tag.split("\"")
+                p.image = fields[1].clone()
+            }
+            if tag.starts_with("<a href=\"") || tag.starts_with("<img src=\"") {
+                let fields = tag.split("\"")
+                out.push(tag.replace(fields[1],fields[1].replace(" ","%20")))
+            } else { out.push(tag) }
+        }
+    }
+    out.replace("<blockquote dir=\"auto\">\n","<blockquote dir=\"auto\">").replace("<li><p dir=\"auto\">","<li>\n<p dir=\"auto\">").replace("</p></li>","</p>\n</li>").replace("<br />","<br>").replace("<hr />","<hr>").replace("\" />","\">")
+}
+
+priv fn js_meta(s:str) -> str {
+    s.replace("\\","\\\\").replace("\"","\\\"").replace("'","\\'").replace("&","\\u0026").replace("<","\\u003C").replace(">","\\u003E").replace("=","\\u003D").replace("\n","\\n")
+}
+
+priv fn meta_tags(c:Config, name:str, page:Page) -> str {
+    if !c.enabled("opengraph") { return "" }
+    let raw = if c.index == name { c.site.clone() } else { name.clone() }
+    let title = js_meta(raw)
+    let description = js_meta(page.summary)
+    let image = if page.image == "" { "" } else { js_meta("https://${c.og}${page.image}") }
+    let address = js_meta("https://${c.og}/${feed_path(raw,false)}")
+    let twitter = js_meta(c.flags.get("twitter.username") ?? "")
+    """
+
+        <meta property="og:site_name" content="${js_meta(c.site)}" />
+        <meta property="og:title" content="$title" />
+        <meta property="og:description" content="$description" />
+        <meta property="og:image" content="$image" />
+        <meta property="og:url" content="$address" />
+        <meta property="og:type" content="website" />
+
+        <meta name="twitter:title" content="$title" />
+        <meta name="twitter:description" content="$description" />
+        <meta name="twitter:image" content="$image" />
+        <meta name="twitter:card" content="summary_large_image" />
+        <meta name="twitter:creator" content="$twitter" />
+        <meta name="twitter:site" content="$twitter" />
+        <meta name="twitter:image:alt" content="$title" />
+
+        <meta name="description" content="$description">
+
+    """
+}

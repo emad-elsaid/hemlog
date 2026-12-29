@@ -1,0 +1,88 @@
+namespace hemlog
+
+test "RSS limits recent pages and sitemap escapes nested names as one segment" {
+    let c = Config { site: "A & B", rss: "rss.test", domain: "map.test", description: "<garden>", rss_limit: 1 }
+    let garden = Map.new<str, Page>()
+    garden.insert("old", Page {})
+    garden.insert("notes/C++ café", Page { title: "Display", body: "<p>Example</p>\n", modified: 1000000000 })
+    let files = Map.new<str, str>()
+    feeds(c, garden, ["notes/C++ café", "old"], mut files)
+    let rss = files.get("+/feed.rss")?
+    assert rss.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    assert rss.contains("<title>A &amp; B</title>")
+    assert rss.contains("<link>https://rss.test/+/feed.rss</link>")
+    assert rss.contains("<description>&lt;garden&gt;</description>\n        <item>")
+    assert rss.contains("<description>&lt;p&gt;Example&lt;/p&gt;&#xA;</description>")
+    assert rss.contains("<pubDate>Thu, 01 Jan 1970 00:00:01 +0000</pubDate>")
+    assert rss.contains("<guid isPermaLink=\"false\">notes/C++ café</guid>")
+    assert rss.contains("<link>https://rss.test/notes/C++%20caf%C3%A9</link>")
+    assert !rss.contains("<title>old</title>")
+    let map = files.get("sitemap.xml")?
+    assert map.contains("<loc>https://map.test/notes%2FC++%20caf%C3%A9</loc></url>\n<url><loc>https://map.test/old</loc>")
+    assert !files.contains(".well-known/webfinger")
+}
+
+test "disabled feeds leave existing files intact" {
+    let c = Config { disabled: ["all"] }
+    c.flags.insert("activitypub.domain", "garden.test")
+    c.flags.insert("activitypub.username", "sam")
+    let files = Map.new<str, str>()
+    files.insert("index.html", "garden")
+    feeds(c, Map.new(), [], mut files)
+    assert files.len() == 1
+    assert files.get("index.html")? == "garden"
+}
+
+test "manifest preserves quoted site names and standalone icon" {
+    let c = Config { site: "A \"Garden\"" }
+    let files = Map.new<str, str>()
+    feeds(c, Map.new(), [], mut files)
+    let json = files.get("manifest.json")?
+    assert json.ends_with("\n}\n")
+    let doc = std.json.Cursor.new(json)
+    assert doc.field("$$schema")?.as_str()?.ends_with("web-manifest-combined.json")
+    assert doc.field("name")?.as_str()? == c.site
+    assert doc.field("short_name")?.as_str()? == c.site
+    assert doc.field("display")?.as_str()? == "standalone"
+    assert doc.field("icons")?.index(0)?.field("src")?.as_str()? == "public/logo.png"
+}
+
+test "ActivityPub discovery and outbox match XLog routes and wire keys" {
+    let c = Config { rss_limit: 0 }
+    c.flags.insert("activitypub.domain", "garden.test")
+    c.flags.insert("activitypub.username", "sam")
+    c.flags.insert("activitypub.summary", "Hi \"there\"")
+    c.flags.insert("activitypub.icon", "/avatar.png")
+    let garden = Map.new<str, Page>()
+    garden.insert("First", Page {})
+    garden.insert("New note", Page { modified: 123000000 })
+    let files = Map.new<str, str>()
+    feeds(c, garden, ["New note", "First"], mut files)
+    assert !files.get("+/feed.rss")?.contains("<item>")
+    let path = "+/activitypub/@sam"
+    let actor = "https://garden.test/$path"
+    let finger = files.get(".well-known/webfinger")?
+    let discovery = std.json.Cursor.new(finger)
+    assert discovery.field("subject")?.as_str()? == "acct:sam@garden.test"
+    assert discovery.field("links")?.index(1)?.field("href")?.as_str()? == actor
+    let profile = files.get("$path/index.html")?
+    let person = std.json.Cursor.new(profile)
+    assert person.field("summary")?.as_str()? == "Hi \"there\""
+    assert person.field("icon")?.field("url")?.as_str()? == "https://garden.test/avatar.png"
+    assert person.field("image")?.field("url")?.as_str()? == "https://garden.test/public/logo.png"
+    let outbox = files.get("$path/outbox/index.html")?
+    let collection = std.json.Cursor.new(outbox)
+    assert collection.field("totalItems")?.as_u64()? == 2
+    assert collection.field("last")?.as_str()? == "$actor/outbox/2"
+    let first = files.get("$path/outbox/1")?
+    assert !first.contains("\n")
+    let page = std.json.Cursor.new(first)
+    assert page.field("id")?.as_str()? == "$actor/outbox/0"
+    assert page.field("prev")?.as_str()? == "$actor/outbox/-1"
+    let activity = page.field("orderedItems")?.index(0)?
+    assert activity.field("actor")?.as_str()? == actor
+    assert activity.field("published")?.as_str()? == "1970-01-01T00:00:00.123Z"
+    assert activity.field("Object")?.field("Content")?.as_str()? == "New note\nhttps://garden.test/New%20note"
+    assert files.contains("$path/outbox/2")
+    assert !files.contains("$path/outbox/3")
+}

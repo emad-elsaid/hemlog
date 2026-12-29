@@ -1,0 +1,122 @@
+namespace hemlog
+
+test "task markup matches XLog and only binds owner source offsets" {
+    let prefix = "---\ntitle: π\n---\n"
+    let source = "- [ ] one\n- [X] two\n"
+    let body = md.to_html(source)
+    let disabled = "<ul>\n<li><input name=\"checked\" type=\"checkbox\" disabled=\"\" > one</li>\n<li><input name=\"checked\" type=\"checkbox\" checked=\"\" disabled=\"\" > two</li>\n</ul>\n"
+    assert task_markup(Config { readonly: true }, source, body) == disabled
+    assert task_markup(Config { build: "out" }, source, body) == disabled
+    assert task_markup(Config { disabled: ["todo"] }, source, body) == body
+    let embedded = task_markup(Config {}, "", body)
+    assert embedded == disabled
+    let owner = html.decode_entities(task_markup(Config {}, "$prefix$source", "$embedded$body","A B"))
+    assert owner.starts_with(disabled)
+    assert owner.contains("\"page\":\"A B\"")
+    assert owner.contains("\"pos\":${prefix.len()+2}}\"> one")
+    assert owner.contains("\"pos\":${prefix.len()+12}}\"> two")
+    assert task_markup(Config {}, source, "$body$body") == "$disabled$disabled"
+}
+
+priv fn action_request(method: str, route: str, body: [u8] = b"", content_type: str = "application/x-www-form-urlencoded") -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("$method /${route.replace(" ", "%20")} HTTP/1.1\r\nHost: localhost\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\n\r\n")
+    rx.push_bytes(body)
+    let scan_at: u64 = 0
+    let .Whole { req } = http.next_request(rx.view_of(), mut scan_at, 65536) else { return http.Response.text(500, "Invalid request") }
+    let request = http.Request.from_wire(req, move rx)
+    action(Config { source: "notes" }, request, route.split("?")[0], pages("notes")?)? ?? http.Response.text(405, "Unhandled")
+}
+
+test "page controls encode names and respect disabled extensions" {
+    let c = Config { disabled: ["editor", "upload-file"] }
+    let controls = action_controls(c, "docs/A B'&", true)
+    assert controls.contains("hx-delete='/+/star/docs%2FA%20B%27%26'")
+    assert controls.contains("X-CSRF-Token")
+    assert !controls.contains("/+/editor/")
+    assert !controls.contains("MediaRecorder")
+    assert action_controls(Config { readonly: true }, "A", false).is_empty()
+    assert action_controls(Config { disabled: ["all"] }, "A", false).is_empty()
+}
+
+test "page actions use XLog routes, preserve task byte offsets and leave a rename notice" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("notes/docs")?
+            let prefix = "---\ntitle: Test\n---\nπ\n```\n- [ ] example\n```\n- "
+            std.sys.write_text("notes/docs/A B.md", "$prefix[ ] task\n")?
+            assert action_request("POST", "+/star/docs/A B")?.status == 204
+            assert std.sys.Fs.read_text("notes/starred.md")? == "docs/A B"
+            assert action_request("DELETE", "+/star/docs/A B")?.headers.contains("HX-Refresh")
+            assert std.sys.Fs.read_text("notes/starred.md")? == ""
+            assert action_request("POST", "+/todo", "page=docs%2FA+B&index=0&checked=on")?.status == 400
+            assert action_request("POST", "+/todo", "page=docs%2FA+B&pos=${prefix.find("[") ?? 0}&checked=on")?.status == 400
+            let form = "page=docs%2FA+B&pos=${prefix.len()}&version="
+            let stale = "$form${std.hash.xxh64("$prefix[ ] task\n",0)}"
+            assert action_request("POST", "+/todo", "$stale&checked=on")?.status == 200
+            assert std.sys.Fs.read_text("notes/docs/A B.md")? == "$prefix[x] task\n"
+            assert action_request("POST", "+/todo", stale)?.status == 409
+            assert action_request("POST", "+/todo", "$form${std.hash.xxh64("$prefix[x] task\n",0)}")?.status == 200
+            assert action_request("POST", "+/todo", "page=docs%2FA+B&pos=-1")?.status == 400
+            assert action_request("GET", "+/file/rename?page=docs%2FA+B")?.status == 200
+            assert action_request("POST", "+/file/rename", "old=docs%2FA+B&new=Moved")?.headers.contains("HX-Redirect: /Moved")
+            assert std.sys.Fs.read_text("notes/docs/A B.md")? == "Renamed to: Moved"
+            assert std.sys.Fs.read_text("notes/Moved.md")? == "$prefix[ ] task\n"
+            assert action_request("DELETE", "+/file/delete?page=Moved")?.status == 200
+            assert !std.sys.Fs.exists("notes/Moved.md")?
+        }
+    }
+}
+
+test "writes reject hidden, traversing, symlink and occupied destinations" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("notes")?
+            std.sys.Fs.make_dir_all("other")?
+            std.sys.Fs.symlink("../other", "notes/out")?
+            std.sys.Fs.symlink("../other/missing", "notes/link.md")?
+            std.sys.write_text("notes/A.md", "original")?
+            for dest in ["../other/B", "/B", ".hidden", "out/B", "link", "A%00B", "a%5Cb"] {
+                assert action_request("POST", "+/file/rename", "old=A&new=$dest")?.status == 400
+            }
+            assert action_request("POST", "+/file/rename", "old=A&new=A")?.status == 409
+            std.sys.write_text("notes/B.md", "occupied")?
+            assert action_request("POST", "+/file/rename", "old=A&new=B")?.status == 409
+            assert std.sys.Fs.read_text("notes/B.md")? == "occupied"
+            assert action_request("GET", "+/file/delete?page=A")?.status == 405
+            assert std.sys.Fs.read_text("notes/A.md")? == "original"
+            assert std.sys.Fs.list("other")?.is_empty()
+        }
+    }
+}
+
+test "multipart uploads use digest filenames and refuse linked public directories" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("notes")?
+            std.sys.write_text("notes/A.md", "    Note  \n")?
+            let body = "--abc\r\nContent-Disposition: form-data; name=\"file\"; filename=\"photo; 1.PNG\"\r\nContent-Type: image/png\r\n\r\nxyz\r\n--abc--\r\n"
+            let kind = "multipart/form-data; boundary=\"abc\""
+            for (mode, _) in upload_modes() {
+                assert action_request("POST", "+/upload-file/$mode?page=A")?.status == 200
+            }
+            std.sys.Fs.symlink("..", "notes/public")?
+            assert action_request("POST", "+/upload-file?page=A", body, kind)?.status == 400
+            std.sys.Fs.remove("notes/public")?
+            assert action_request("POST", "+/upload-file?page=A", body, kind)?.status == 302
+            let asset = "public/${std.enc.hex_str(std.crypto.sha256("xyz"))}.png"
+            assert std.sys.Fs.read_text("notes/$asset")? == "xyz"
+            assert std.sys.Fs.read_text("notes/A.md")? == "    Note  \n\n![](/$asset)\n"
+            assert action_request("POST", "+/upload-file", body, kind)?.status == 200
+            let binary = std.bytes.Bytes.new()
+            binary.push_str("--abc\r\nContent-Disposition: form-data; name=\"page\"\r\n\r\nA\r\n--abc\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.webm\"\r\n\r\n")
+            let media = b"\xff\x00\r\n--abcdef\r\n--abc--xyz"
+            binary.push_bytes(media)
+            binary.push_str("\r\n--abc--\r\n")
+            assert action_request("POST", "+/upload-file?page=B", binary.view_of(), kind)?.status == 400
+            assert action_request("POST", "+/upload-file", binary.view_of(), kind)?.status == 302
+            let video = "/public/${std.enc.hex_str(std.crypto.sha256(media))}.webm"
+            assert std.sys.Fs.read_text("notes/A.md")?.contains("<video controls src=\"$video\"></video>")
+        }
+    }
+}

@@ -1,0 +1,166 @@
+namespace hemlog
+
+priv fn feeds(c: Config, garden: Map<str, Page>, recent: Vec<str>, mut files: Map<str, str>) {
+    if c.enabled("rss") { files.insert("+/feed.rss", rss_feed(c, garden, recent)) }
+    if c.enabled("sitemap") { files.insert("sitemap.xml", sitemap_xml(c.domain, garden)) }
+    if c.enabled("manifest") {
+        let site = std.json.encode(c.site)
+        files.insert("manifest.json", """
+            {
+              "$$schema": "https://json.schemastore.org/web-manifest-combined.json",
+              "name": $site,
+              "short_name": $site,
+              "start_url": "/",
+              "display": "standalone",
+              "icons": [
+                {
+                  "src": "public/logo.png",
+                  "type": "image/png",
+                  "sizes": "any"
+                }
+              ]
+            }
+
+            """)
+    }
+    if c.enabled("activitypub") { activitypub(c, garden, recent, mut files) }
+}
+
+priv fn feed_path(name: str, segment: bool) -> str {
+    let path = ""
+    std.url.encode_component(mut path, name)
+    if !path.contains("%") { return move path }
+    let escaped = path.replace("%24", "$").replace("%26", "&").replace("%2B", "+").replace("%3A", ":").replace("%3D", "=").replace("%40", "@")
+    if segment { move escaped } else { escaped.replace("%2F", "/").replace("%2C", ",").replace("%3B", ";") }
+}
+
+priv fn sitemap_xml(domain: str, garden: Map<str, Page>) -> str {
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">"
+    let names = garden.keys_view().to_vec()
+    names.sort()
+    for name in names {
+        xml.push("\n<url><loc>https://$domain/${feed_path(name, true)}</loc></url>")
+    }
+    xml.push("\n</urlset>")
+    move xml
+}
+
+priv fn rss_text(text: str) -> str {
+    let out = ""
+    for ch in text.chars() {
+        match ch {
+            9 => out.push("&#x9;")
+            10 => out.push("&#xA;")
+            13 => out.push("&#xD;")
+            34 => out.push("&#34;")
+            38 => out.push("&amp;")
+            39 => out.push("&#39;")
+            60 => out.push("&lt;")
+            62 => out.push("&gt;")
+            _ if ch < 32 || ch == 65534 || ch == 65535 => out.push("�")
+            _ => std.text.push_char(mut out, ch)
+        }
+    }
+    move out
+}
+
+priv fn rss_feed(c: Config, garden: Map<str, Page>, recent: Vec<str>) -> str {
+    let base = "https://${rss_text(c.rss)}"
+    let xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0">
+            <channel>
+                <title>${rss_text(c.site)}</title>
+                <link>$base/+/feed.rss</link>
+                <language>en-US</language>
+                <description>${rss_text(c.description)}</description>
+        """
+    for i in 0..std.num.min(c.rss_limit, recent.len()) {
+        let name = recent[i]
+        let .Some(page) = garden.get_view(name) else { continue }
+        let title = rss_text(name)
+        let date = std.time.utc(std.time.Timestamp { ns: page.modified })
+        let published = std.time.format_civil(date, "%a, %d %b %Y %T +0000")
+        xml.push("\n")
+        xml.push("""
+                    <item>
+                        <title>$title</title>
+                        <description>${rss_text(page.body)}</description>
+                        <pubDate>$published</pubDate>
+                        <guid isPermaLink="false">$title</guid>
+                        <link>$base/${rss_text(feed_path(name, false))}</link>
+                    </item>
+            """)
+    }
+    xml.push("\n    </channel>\n</rss>")
+    move xml
+}
+
+priv const STREAMS: str = "https://www.w3.org/ns/activitystreams"
+
+priv fn activity_json(text: str) -> str {
+    text.replace("\n", "").replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+}
+
+priv fn activitypub(c: Config, garden: Map<str, Page>, recent: Vec<str>, mut files: Map<str, str>) {
+    let domain = c.flags.get("activitypub.domain") ?? ""
+    let user = c.flags.get("activitypub.username") ?? ""
+    if domain == "" || user == "" || user.contains("/") || user.contains("\\") { return }
+    let base = "https://$domain"
+    let path = "+/activitypub/@$user"
+    let actor = "$base/$path"
+    let profile = std.json.encode(actor)
+    let home = std.json.encode(base)
+    let subscribe = "$base/authorize_interaction?uri={uri}"
+    files.insert(".well-known/webfinger", activity_json("""
+        {"subject":${std.json.encode("acct:$user@$domain")},"aliases":[$home,$profile],"links":[
+        {"href":$home,"rel":"http://webfinger.net/rel/profile-page","type":"text/html"},
+        {"href":$profile,"rel":"self","type":"application/activity+json"},
+        {"rel":"http://ostatus.org/schema/1.0/subscribe","template":${std.json.encode(subscribe)}}]}
+        """))
+    let username = std.json.encode(user)
+    let summary = c.flags.get("activitypub.summary") ?? ""
+    let bio = if summary == "" { "" } else { "\"summary\":${std.json.encode(summary)}," }
+    let icon = c.flags.get("activitypub.icon") ?? "/public/logo.png"
+    let image = c.flags.get("activitypub.image") ?? "/public/logo.png"
+    let inbox = std.json.encode("$actor/inbox")
+    let outbox = "$actor/outbox"
+    files.insert("$path/index.html", activity_json("""
+        {"@context":"$STREAMS","id":$profile,"type":"Person",
+        "preferredUsername":$username,"name":$username,$bio
+        "url":$home,"inbox":$inbox,"outbox":${std.json.encode(outbox)},
+        "endpoints":{"sharedInbox":$inbox},
+        "icon":{"mediaType":"image/png","type":"Image","url":${std.json.encode("$base$icon")}},
+        "image":{"mediaType":"image/png","type":"Image","url":${std.json.encode("$base$image")}}}
+        """))
+    let count = recent.len()
+    let total = if count == 0 { "" } else { "\"totalItems\":$count," }
+    files.insert("$path/outbox/index.html", activity_json("""
+        {"@context":"$STREAMS","id":${std.json.encode(outbox)},"type":"OrderedCollection",
+        $total"first":${std.json.encode("$outbox/1")},"last":${std.json.encode("$outbox/$count")}}
+        """))
+    for i in 0..count {
+        let name = recent[i]
+        let .Some(page) = garden.get_view(name) else { continue }
+        let link = "$base/${feed_path(name, false)}"
+        let entry = outbox_page(actor, i, name, link, page.modified)
+        files.insert("$path/outbox/${i + 1}", move entry)
+    }
+}
+
+priv fn outbox_page(actor: str, i: u64, name: str, link: str, modified: i64) -> str {
+    let outbox = "$actor/outbox"
+    let profile = std.json.encode(actor)
+    let published = std.time.format_rfc3339(std.time.Timestamp { ns: modified })
+    let id = std.json.encode(link)
+    let audience = "[\"$STREAMS#Public\"]"
+    let content = std.json.encode("$name\n$link")
+    activity_json("""
+        {"@context":"$STREAMS","id":${std.json.encode("$outbox/$i")},"type":"OrderedCollectionPage",
+        "prev":${std.json.encode("$outbox/${i.to_i64() - 1}")},"next":${std.json.encode("$outbox/${i + 1}")},
+        "partOf":${std.json.encode(outbox)},"orderedItems":[{
+        "id":$id,"type":"Create","actor":$profile,"published":"$published","to":$audience,
+        "Object":{"id":$id,"type":"Note","published":"$published","url":$id,
+        "attributedTo":$profile,"to":$audience,"Content":$content}}]}
+        """)
+}

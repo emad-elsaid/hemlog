@@ -1,0 +1,32 @@
+namespace hemlog
+
+test "XLog dates normalize all layouts and preserve the next byte" {
+    let p = Page {}
+    let expected = " <a href=\"/+/date/4-2-2023\" class=\"tag\"><span class=\"icon\"><i class=\"fa-regular fa-clock\"></i></span><span>4 February 2023<span></a> "
+    let tokens: Vec<str> = ["2023-02-04", "2023-2-4"]
+    for sep in ["-", "/", "\\"] {
+        for month in ["Feb", "fEbRuArY"] {
+            tokens.push("2023$sep$month${sep}4")
+            tokens.push("04$sep$month${sep}2023")
+            tokens.push("$month${sep}4${sep}2023")
+        }
+    }
+    for token in tokens {
+        assert date_at("On $token-extra", 3, mut p) == .Some((3 + token.len(), expected.clone()))
+    }
+    assert p.dates == ["2023-02-04"]
+}
+
+test "XLog dates require valid calendar days and complete tokens" {
+    let p = Page {}
+    for token in [
+        "2023-2-29", "31-Apr-2020", "2024/2/29", "29-2-2024", "Feb/29-2024",
+        "2024-02-29th", "2024-02-29日", "2024-02-029", "2024-00-01",
+        "Sept-2-2024", "Sep-2-24", "2024-02-"
+    ] {
+        assert date_at(token, 0, mut p) is .None
+    }
+    assert p.dates.len() == 0
+    assert date_at("2024-2-29.", 0, mut p) is .Some(_)
+    assert p.dates == ["2024-02-29"]
+}

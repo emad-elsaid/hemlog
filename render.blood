@@ -1,0 +1,141 @@
+namespace hemlog
+
+priv fn date_label(ns: i64) -> str {
+    let d = std.time.utc(std.time.Timestamp { ns: ns }).date
+    let day:u8 = d.day
+    "${std.time.weekday_long(std.time.weekday(d))} $day ${std.time.month_long(d.month)} ${d.year}"
+}
+
+priv fn render(c: Config, garden: Map<str,Page>) -> Map<str,str> {
+    let files = Map.new<str,str>()
+    let recent = garden.keys_view().to_vec()
+    recent.sort_by({ a, b =>
+        let x = if garden.get_view(a) is .Some(p) { p.modified } else { 0 }
+        let y = if garden.get_view(b) is .Some(p) { p.modified } else { 0 }
+        if x > y { .Less } else if x < y { .Greater } else { std.text.cmp(a,b) }
+    })
+    for name in garden.keys_view() {
+        let .Some(page) = garden.get_view(name) else { continue }
+        let body = "${before_widgets(c,name,page)}${page.body}${after_widgets(c,name,page,garden)}"
+        if c.build == "" && !c.readonly {
+            body.push("<button class='button' id='edit' data-url='/+/edit${url(name)}'>Edit Markdown</button>")
+            body.push(action_controls(c, name, c.stars.contains(name)))
+            body.push(format_controls(c, name))
+        }
+        let doc = static_page(c, name, page, body, garden)
+        if name == c.index { files.insert("index.html", doc.clone()) }
+        if name == c.missing { files.insert("404.html", doc.clone()) }
+        files.insert("$name/index.html", move doc)
+    }
+    indices(c, garden, recent, mut files)
+    feeds(c, garden, recent, mut files)
+    if c.build == "" && c.enabled("search") {
+        let search = Map.new<str,str>()
+        for key in recent {
+            if garden.get_view(key) is .Some(p) { search.insert(url(key), "${p.title}\n${p.raw}") }
+        }
+        files.insert("search.json", std.json.encode(search))
+        files.insert("+/search/index.html", static_list(c, "+/search", """
+            <input id="query" class="input" type="search" autofocus placeholder="Search pages"><section id="results"></section>
+            <script>
+            const q=document.querySelector('#query'), results=document.querySelector('#results');
+            fetch('/search.json').then(r=>r.json()).then(data=>{
+              q.oninput=()=>{
+                results.replaceChildren();
+                for(const [url,text] of Object.entries(data)){
+                  if(!text.toLowerCase().includes(q.value.toLowerCase()))continue;
+                  const a=document.createElement('a');a.href=url;a.textContent=text.split('\\n')[0];
+                  results.append(a,document.createElement('br'));
+                }
+              };q.oninput();
+            });
+            </script>
+            """, garden))
+    }
+    move files
+}
+
+priv fn bundle_files(c: Config) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "${c.bundle}/static"
+    let paths = assets(root, .None)?
+    if c.enabled("mathjax") { collect(root, "js/output", .None, mut paths)? }
+    if c.enabled("mathjax") { paths.push("js/tex-chtml-full.js") }
+    if c.enabled("livecodes") { paths.push("js/livecodes.umd.js") }
+    move paths
+}
+
+priv fn destination(c: Config, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dest = c.build.clone()
+    for part in path.split("/") {
+        if part == "" || part == "." || part == ".." { fail std.sys.io_of(std.os.EINVAL, path) }
+        dest.push("/$part")
+        if std.sys.Fs.exists(dest)? && std.sys.Fs.lstat(dest)?.kind == .Symlink {
+            fail std.sys.io_of(std.os.EINVAL, dest)
+        }
+    }
+    std.sys.Fs.make_dir_all(std.path.parent(dest) ?? ".")?
+    move dest
+}
+
+priv fn site(mut c: Config, mut binary: Map<str,Vec<u8>>) -> Map<str,str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let garden = read_garden(c)?
+    c.stars.clear()
+    if c.enabled("star") && std.sys.Fs.exists("${c.source}/starred.md")? {
+        if std.sys.Fs.lstat("${c.source}/starred.md")?.kind == .File {
+            for line in std.sys.Fs.read_text("${c.source}/starred.md")?.lines() {
+                if !line.trim().is_empty() { c.stars.push(line.trim()) }
+            }
+        }
+    }
+    let files = render(c, garden)
+    if c.build != "" {
+        for key in garden.keys_view() {
+            let .Some(p) = garden.get_view(key) else { continue }
+            if p.suffix.is_empty() { continue }
+            let path = "$key/index.html"
+            let bytes = static_bytes(files.get(path) ?? "",p)
+            if key == c.index { binary.insert("index.html",bytes.clone()) }
+            if key == c.missing { binary.insert("404.html",bytes.clone()) }
+            binary.insert(move path,move bytes)
+        }
+    }
+    if c.enabled("photos") { media_files(c, garden, mut files, mut binary)? }
+    move files
+}
+
+priv fn build(c: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all(c.build)?
+    let out = std.sys.Fs.lstat(c.build)?
+    let inplace = out.file_id().is_some() && out.file_id() == std.sys.Fs.stat(c.source)?.file_id()
+    if out.kind != .Dir || (!inplace && !std.sys.Fs.list(c.build)?.is_empty()) {
+        std.sys.Stdio.eprintln("Use --build . in the source or a new output directory.")
+        return 2
+    }
+    let paths = if inplace { [] } else { assets(c.source, out.file_id())? }
+    if paths.contains("") {
+        std.sys.Stdio.eprintln("Output must be outside public/.")
+        return 2
+    }
+    let binary = Map.new<str,Vec<u8>>()
+    let config = c.clone()
+    let files = site(mut config, mut binary)?
+    for path in files.keys_view() {
+        if binary.contains(path) { continue }
+        let dest = destination(c,path)?
+        let text = files.get(path) ?? ""
+        std.sys.Fs.write_atomic(dest, text)?
+    }
+    for path in binary.keys_view() {
+        let data = binary.get(path) ?? []
+        std.sys.Fs.write_atomic(destination(c,path)?, data)?
+    }
+    for path in paths {
+        let dest = destination(c,path)?
+        if !std.sys.Fs.exists(dest)? { let _ = std.sys.Fs.copy_file("${c.source}/$path", dest)? }
+    }
+    for path in bundle_files(c)? {
+        if (path == "public/blocks.css" && !c.enabled("blocks")) || std.sys.Fs.exists("${c.build}/$path")? { continue }
+        let _ = std.sys.Fs.copy_file("${c.bundle}/static/$path", destination(c,path)?)?
+    }
+    0
+}

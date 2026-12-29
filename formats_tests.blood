@@ -1,0 +1,106 @@
+namespace hemlog
+
+test "HTML sources are opt-in, nested, raw and subordinate to Markdown" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        std.sys.Fs.make_dir_all("notes/docs/.private")?
+        std.sys.write_text("notes/docs/index.htm", "<p>First</p>")?
+        std.sys.write_text("notes/docs/index.html", "second")?
+        std.sys.write_text("notes/docs/file.xhtml", "<hr/>")?
+        std.sys.write_text("notes/docs/.private/no.html", "hidden")?
+        std.sys.write_text("notes/docs/no.md", "plain")?
+        std.sys.write_text("notes/docs/no.html", "ignored")?
+        std.sys.write_text("notes/docs/secret.md.pgp", "ciphertext")?
+        let c = Config { source: "notes", build: "out" }
+        c.flags.insert("gpg", "test")
+        assert extra_pages(c)?.is_empty()
+        c.flags.insert("html", "true")
+        let found = extra_pages(c)?
+        assert found.len() == 2
+        assert found.get("docs/index")?.body == "<p>First</p>"
+        assert found.get("docs/file")?.body == "<hr/>"
+        assert format_controls(c, "docs/index") == ""
+        c.disabled = ["html"]
+        assert extra_pages(c)?.is_empty()
+    }
+}
+
+test "Pandoc discovery respects reader priority and ignores unsupported suffixes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("notes")?
+        for ext in ["org", "rst", "rtf", "odt", "docx"] {
+            std.sys.write_text("notes/key.$ext", "data")?
+            std.sys.write_text("notes/$ext.$ext", "data")?
+        }
+        let found = Map.new<str, str>()
+        scan_formats("notes", "", ["org", "rst", "rtf", "odt"], mut found)?
+        assert found.len() == 5
+        assert found.get("key")? == "org"
+        assert !found.contains("docx")
+    }
+}
+
+test "GPG actions reject hidden paths, symlinks, conflicts and missing originals" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let c = Config { source: "notes" }
+        assert format_controls(c, "a") == ""
+        c.flags.insert("gpg", "test")
+        assert format_controls(c, "docs/A B").contains("hx-post=\"/+/gpg/encrypt/docs%2FA%20B\"")
+        std.sys.Fs.make_dir_all("notes/.private")?
+        std.sys.write_text("notes/.private/key.md", "secret")?
+        std.sys.Fs.symlink(".private", "notes/link")?
+        std.sys.Fs.symlink(".private/key.md", "notes/sym.md")?
+        for key in ["../key", "C:test", "/key", "a\\b", ".private/key", "link/key", "sym", "missing"] {
+            assert convert_page(c, key, false)?.status == 404
+        }
+        std.sys.write_text("notes/test.md", "original")?
+        std.sys.write_text("notes/test.md.pgp", "ciphertext")?
+        assert convert_page(c, "test", true)?.status == 409
+        assert convert_page(c, "test", false)?.status == 409
+        assert std.sys.Fs.read_text("notes/test.md")? == "original"
+        assert std.sys.Fs.read_text("notes/test.md.pgp")? == "ciphertext"
+        c.readonly = true
+        assert format_controls(c, "test") == ""
+        c.readonly = false
+        c.disabled = ["pgp"]
+        assert format_controls(c, "test") == ""
+    }
+}
+
+test "publishing converted bytes refuses to overwrite an existing destination" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let file = dir.join("test.md")?
+        publish_format(file, "first")?
+        assert (try publish_format(file, "second")).is_err()
+        assert std.sys.Fs.read_text(file)? == "first"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "GPG routes only convert explicitly requested pages in writable local previews" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let c = Config { source: "notes" }
+        c.flags.insert("gpg", "test")
+        let span = std.bytes.Span { off: 0, len: 0 }
+        let head = http.RequestHead {
+            method: .Post, target: span, path_len: 0, minor: 1, headers: span,
+            header_count: 0, content_length: 0, chunked: false, keep_alive: false
+        }
+        let req = http.Request { head: head, body_span: span, rx: std.bytes.Bytes.new() }
+        assert format_action(c, req, "+/edit/note")?.is_none()
+        for action in ["encrypt", "decrypt"] {
+            let result = format_action(c, req, "+/gpg/$action/missing")?
+            assert result.is_some()
+            if result is .Some(resp) { assert resp.status == 404 }
+        }
+        c.bind = "0.0.0.0:3000"
+        assert format_action(c, req, "+/gpg/decrypt/private")?.is_none()
+        c.bind = "127.0.0.1:3000"
+        c.readonly = true
+        assert format_action(c, req, "+/gpg/decrypt/private")?.is_none()
+        c.readonly = false
+        c.build = "out"
+        assert format_action(c, req, "+/gpg/decrypt/private")?.is_none()
+    }
+}
