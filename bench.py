@@ -41,4 +41,4 @@ with tempfile.TemporaryDirectory() as tmp:
     x, h = source_lines(args.xlog, "go"), source_lines(project, "blood")
     print(f"Production lines: {x:,} / {h:,} ({x / h:.1f}× fewer)", flush=True)
     subprocess.run([sys.executable, project / "parity.py", args.site, go, project / "hemlog",
-                    "--git", "--runs", str(args.runs)], check=True)
+                    "--git", "--memory", "--runs", str(args.runs)], check=True)

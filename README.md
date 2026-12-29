@@ -8,16 +8,18 @@ Both generators built [emad-elsaid.github.io at `35cf827`](https://github.com/em
 
 | Metric | XLog (Go 1.27.5) | [Hemlog](https://github.com/emad-elsaid/hemlog/tree/cf565f1) (Blood 0.0.26) |
 |---|---:|---:|
-| Median build | 4.476 s | **0.221 s** (20.3× faster) |
-| Fastest build | 4.358 s | 0.213 s (20.5× faster) |
-| Slowest build | 4.532 s | 0.223 s (20.3× faster) |
+| Median build | 4.438 s | **0.214 s** (20.7× faster) |
+| Fastest build | 4.405 s | 0.212 s (20.8× faster) |
+| Slowest build | 4.501 s | 0.215 s (20.9× faster) |
+| Median peak memory (RSS) | 120.38 MiB | **84.55 MiB** (1.4× lower, 29.8% less) |
 | Default binary | 31.16 MiB | **2.61 MiB** (11.9× smaller) |
 | Stripped binary | 23.77 MiB | 2.61 MiB (9.1× smaller) |
 | Stripped binary + required assets | 23.77 MiB | **8.97 MiB** (2.7× smaller) |
 | Production source lines | 7,732 | **4,579** (1.7× fewer) |
 
-Six builds per generator, alternating execution order on an AMD Ryzen 7 2700X running Linux x86-64. Both used the same website workflow flags and tracked thumbnail and link-preview caches. Timings include process startup and file writes but exclude compilation, source copying and output hashing. [Reproduce the benchmark](#reproduce-the-benchmark).
+Six builds per generator, alternating execution order on an AMD Ryzen 7 2700X running Linux x86-64. Both used the same website workflow flags and tracked thumbnail and link-preview caches. Timings include GNU `time` overhead, process startup and file writes but exclude compilation, source copying and output hashing. [Reproduce the benchmark](#reproduce-the-benchmark).
 
+- **Memory:** GNU `/usr/bin/time -f %M` measures peak resident memory per build, not the sum across processes. Peaks ranged from 114.64 to 132.73 MiB for XLog and 84.39 to 84.64 MiB for Hemlog.
 - **Size:** XLog embeds its assets. Hemlog ships `static/` and `emoji.json` separately. Blood strips its binary by default; the stripped Go build uses `-ldflags="-s -w"`.
 - **Lines:** Counts nonblank lines that do not start with `//` after trimming whitespace in tracked `.go` and `.blood` files. Excludes tests, the vendored Markdown parser and `package.blood`. Inline templates count; separate template files do not.
 

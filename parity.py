@@ -51,19 +51,25 @@ def workflow_flags(source):
     return flags
 
 
-def build(binary, src, dest, flags):
+def build(binary, src, dest, flags, memory):
     shutil.copytree(src, dest, symlinks=True, ignore=shutil.ignore_patterns(".git"))
     if any(p.is_symlink() for p in dest.rglob("*")):
         raise ValueError("Use a source tree without symlinks")
+    cmd = [binary, *flags]
+    if memory:
+        report = dest.with_suffix(".rss").resolve()
+        cmd = ["/usr/bin/time", "-f", "%M", "-o", report, *cmd]
     with dest.with_suffix(".log").open("wb") as log:
         start = time.perf_counter()
-        run = subprocess.run([binary, *flags], cwd=dest, stdout=log, stderr=subprocess.STDOUT,
+        run = subprocess.run(cmd, cwd=dest, stdout=log, stderr=subprocess.STDOUT,
                              env={**os.environ, "TZ": "UTC"})
         elapsed = time.perf_counter() - start
     if run.returncode:
         raise RuntimeError(dest.with_suffix(".log").read_bytes()[-2000:])
-    print(binary.name, f"{elapsed:.3f}s", flush=True)
-    return snapshot(dest), elapsed
+    peak = int(report.read_text()) / 1024 if memory else None
+    detail = f", peak RSS {peak:.2f} MiB" if memory else ""
+    print(binary.name, f"{elapsed:.3f}s{detail}", flush=True)
+    return snapshot(dest), elapsed, peak
 
 
 def compare(a, b, inputs):
@@ -87,6 +93,7 @@ if __name__ == "__main__":
     cli.add_argument("--keep", type=Path)
     cli.add_argument("--git", action="store_true", help="use HEAD with last-change timestamps")
     cli.add_argument("--runs", type=int, default=1)
+    cli.add_argument("--memory", action="store_true", help="measure peak RSS with GNU time on Linux")
     args = cli.parse_args()
     if args.runs < 1:
         cli.error("--runs must be positive")
@@ -103,13 +110,16 @@ if __name__ == "__main__":
         inputs = snapshot(source)
         binaries = {"a": args.reference.resolve(), "b": args.candidate.resolve()}
         times = {"a": [], "b": []}
+        peaks = {"a": [], "b": []}
         reference = None
         for i in range(args.runs):
             outputs = {}
             for label in "ab" if i % 2 == 0 else "ba":
                 dest = root / (label if i == 0 else f"{label}{i}")
-                outputs[label], elapsed = build(binaries[label], source, dest, flags)
+                outputs[label], elapsed, peak = build(binaries[label], source, dest, flags, args.memory)
                 times[label].append(elapsed)
+                if peak is not None:
+                    peaks[label].append(peak)
                 if i > 0:
                     shutil.rmtree(dest)
             if reference is None:
@@ -120,3 +130,5 @@ if __name__ == "__main__":
                 raise SystemExit(1)
         for label, samples in times.items():
             print(binaries[label].name, f"median {statistics.median(samples):.3f}s")
+            if peaks[label]:
+                print(binaries[label].name, f"median peak RSS {statistics.median(peaks[label]):.2f} MiB")
