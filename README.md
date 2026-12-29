@@ -2,6 +2,19 @@
 
 Native Blood port of [XLog](https://github.com/emad-elsaid/xlog) at `f0e4d8d`. The executable uses Blood 0.0.26, with no Go backend. Python is for verification and benchmarking.
 
+## Benchmarks
+
+Hemlog built [emad-elsaid.github.io at `35cf827`](https://github.com/emad-elsaid/emad-elsaid.github.io/tree/35cf827d2af4ea7a24f3bb88df9ebdf6d2acba3e) **20.3× faster** by median build time. All **967 generated files** matched byte for byte in every run. The complete output trees matched too: 1,924 files, with no missing or extra paths.
+
+| Static site generator | Median build | Fastest | Slowest |
+|---|---:|---:|---:|
+| XLog (Go 1.27.5, deterministic patch) | 4.476 s | 4.358 s | 4.532 s |
+| [Hemlog `cf565f1`](https://github.com/emad-elsaid/hemlog/tree/cf565f1) (Blood 0.0.26) | **0.221 s** | 0.213 s | 0.223 s |
+
+Six builds per generator, alternating execution order on an AMD Ryzen 7 2700X running Linux x86-64. Both used the same website workflow flags and tracked thumbnail and link-preview caches. Timings include process startup and file writes but exclude compilation, source copying and output hashing. [Reproduce the benchmark](#reproduce-the-benchmark).
+
+## Getting started
+
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 cd ~/code/hemlog
@@ -24,13 +37,11 @@ Use an empty output directory outside `public/`. `--build .` inside a disposable
 
 Hemlog renders Markdown, XLog templates, widgets, shortcodes, code highlighting, photo galleries, feeds, ActivityPub files, tag and date indexes, and metadata. The preview server supports search, edits, tasks, file operations and uploads. Optional integrations use external tools including Pandoc, GPG and ImageMagick.
 
-The verified target is `emad-elsaid.github.io` at `db5a2bf`, including its tracked thumbnail and link-preview caches. Hemlog reads cached link metadata; it does not fetch missing generic previews. Uncached thumbnails, other Markdown inputs, third-party extensions and interactive integrations may differ. Static descriptions preserve XLog's 200-byte cutoff, including incomplete UTF-8 characters on 12 pages.
+Hemlog reads cached link metadata; it does not fetch missing generic previews. Uncached thumbnails, other Markdown inputs, third-party extensions and interactive integrations may differ. Static descriptions preserve XLog's 200-byte cutoff, including incomplete UTF-8 characters on 12 pages.
 
 Like XLog, Hemlog keys cached thumbnails by path. When replacing a photo at the same path, remove its `.cache/photo-<sha256-of-path>` file to regenerate the thumbnail.
 
-## Reproduce the comparison
-
-Six alternating builds of `db5a2bf` on Linux x86-64: median **4.510 s** for deterministic XLog and **0.220 s** for Hemlog. All 965 generated files and all 1,920 files in the complete checkout matched on every run.
+## Reproduce the benchmark
 
 The upstream release inserts random CSRF tokens and has unstable output ordering. `xlog-deterministic.patch` provides the Go reference used here. Apply it in a separate clean checkout:
 
@@ -38,10 +49,12 @@ The upstream release inserts random CSRF tokens and has unstable output ordering
 cd ~/code/hemlog
 git -C ~/code/xlog worktree add --detach ~/code/xlog-reference f0e4d8d
 git -C ~/code/xlog-reference apply "$PWD/xlog-deterministic.patch"
-python3 bench.py ~/code/xlog-reference ~/code/emad-elsaid.github.io --runs 6
+git -C ~/code/emad-elsaid.github.io fetch origin master
+git -C ~/code/emad-elsaid.github.io worktree add --detach ~/code/hemlog-benchmark-site 35cf827
+python3 bench.py ~/code/xlog-reference ~/code/hemlog-benchmark-site --runs 6
 ```
 
-`bench.py` compiles both programs. `parity.py --git` exports the website's HEAD, restores last-change Git timestamps, and runs each binary in a fresh copy using the workflow arguments and UTC. It checks every relative file path and SHA-256 digest, without normalizing content. The generated count excludes unchanged inputs. Each run must match the first Go build. Timing includes process startup and file writes, excluding compilation, copying and hashing. Execution order alternates.
+`bench.py` compiles both programs. `parity.py --git` exports the website's HEAD, restores last-change Git timestamps, and runs each binary in a fresh copy using the workflow arguments and UTC. It checks every relative file path and SHA-256 digest, without normalizing content. The generated count excludes unchanged inputs. Each run must match the first Go build.
 
 To check the local working tree, including untracked files, use an existing deterministic Go binary:
 
