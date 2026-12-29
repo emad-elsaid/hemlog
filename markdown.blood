@@ -138,7 +138,9 @@ priv fn decorate(c:Config, text:str, lookup:Map<u8,Vec<Mention>>, emoji:Map<str,
                 else { typography(raw,mut quotes) }
             } else { inline_text(c,raw,lookup,emoji,mut p,mut quotes) }
             if para && raw.contains("\n") && !(raw.ends_with("\n") && (text[end..text.len()].starts_with("<ul>") || text[end..text.len()].starts_with("<ol") || text[end..text.len()].starts_with("<blockquote>") || text[end..text.len()].starts_with("<p>"))) {
-                part = part.replace("\n","<br>\n")
+                if raw.starts_with("\n") && (out.ends_with("<br>") || out.ends_with("<br />")) {
+                    part = "\n${part[1..part.len()].clone().replace("\n","<br>\n")}"
+                } else { part = part.replace("\n","<br>\n") }
             }
             out.push(part)
             i = end
@@ -148,7 +150,7 @@ priv fn decorate(c:Config, text:str, lookup:Map<u8,Vec<Mention>>, emoji:Map<str,
         let tag = text[i..stop+1].clone()
         if tag == "<hemlog-inline>" {
             let end = text.find_from("</hemlog-inline>",stop+1) ?? break
-            out.push(text[stop+1..end])
+            out.push("<span>\\(${text[stop+1..end]}\\)</span>${math_script()}")
             i = end+16
             continue
         }
@@ -173,6 +175,8 @@ priv fn decorate(c:Config, text:str, lookup:Map<u8,Vec<Mention>>, emoji:Map<str,
         if tag == "</p>" || tag == "</li>" || tag == "<ul>" || tag.starts_with("<ol") || tag == "<blockquote>" { para = false }
         if tag == "<ul>" || tag == "<ol>" || tag.starts_with("<ol start=") || tag == "<p>" || tag == "<blockquote>" {
             out.push("${tag[0..tag.len()-1]}$dir>")
+        } else if tag.starts_with("<th align=\"") || tag.starts_with("<td align=\"") {
+            out.push(tag.replace("align=\"","style=\"text-align:"))
         } else if tag.starts_with("<h") && tag.len() >= 4 && std.text.is_ascii_digit(tag.byte(2)) {
             let end = text.find_from("</h",i) ?? i
             heading = slug(html.decode_entities(text[i..end].clone().replace("<code>","").replace("</code>","")),mut ids)

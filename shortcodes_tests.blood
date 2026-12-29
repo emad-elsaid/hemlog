@@ -43,11 +43,14 @@ test "embeds recurse safely and tag grids order by recency then page name" {
     }
 }
 
-test "math and diagram syntax escape HTML, protect code and load scripts once" {
+test "math and diagram syntax escape HTML and protect code" {
     provide { std.sys.Host } {
         let source = "Math $$x_i * y < z$$ and `$$x$$`\n$$$$\na & b\n$$$$\n```mermaid\nA-->B</pre>\n```\n```js livecodes height=4em\n</code>\n```\n```html livecodes\n<b>\n```"
         let out = shortcodes(Config {}, source, Map.new())?
-        assert out.contains("<span>\\(x_i * y &lt; z\\)</span>")
+        let page = Page {}
+        let rendered = article(Config {},out,Map.new(),Map.new(),mut page)
+        assert rendered.contains("<span>\\(x_i * y &lt; z\\)</span>")
+        assert std.text.count(rendered,"tex-chtml-full.js") == 2
         assert out.contains("`$$x$$`")
         assert out.contains("\\[a &amp; b")
         assert out.contains("tex-chtml-full.js")

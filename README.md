@@ -58,3 +58,9 @@ blood test
 blood build -o hemlog
 python3 smoke.py
 ```
+
+## GitHub Pages comparison
+
+The **Website preview** workflow checks out the latest `emad-elsaid/emad-elsaid.github.io` on pushes to Hemlog's `master`, when Hemlog becomes public, or on manual dispatch. The `original-website` artifact contains the in-place build. The separate Pages copy uses `/hemlog/` for root-relative navigation and assets, requests no indexing, and excludes the production CNAME, hidden files and Markdown sources.
+
+After making the repository public, select **Settings → Pages → Source → GitHub Actions**. Then run **Actions → Website preview → Run workflow** on `master`. Repeat the manual run to preview website-only changes. The deployment job reports the live URL.

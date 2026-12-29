@@ -18,7 +18,9 @@ def preview(site, out, prefix):
             continue
         dest = out / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if path.suffix in (".html", ".css"):
+        if rel == Path("manifest.json"):
+            dest.write_bytes(path.read_bytes().replace(b'"start_url": "/"', b'"start_url": "' + prefix + b'"'))
+        elif path.suffix in (".html", ".css"):
             data = path.read_bytes()
             if path.suffix == ".html":
                 data = attrs.sub(lambda m: m[1] + prefix, data)

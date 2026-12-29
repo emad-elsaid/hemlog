@@ -64,6 +64,19 @@ priv fn rss_text(text: str) -> str {
     move out
 }
 
+priv fn rss_body(body:str) -> str {
+    if !body.contains("style=\"text-align:") { return rss_text(body) }
+    // XLog's second render appends alignment to the cached table cell style.
+    let text = body.clone()
+    for alignment in ["left","right","center"] {
+        let style = "text-align:$alignment"
+        for tag in ["td","th"] {
+            text = text.replace("<$tag style=\"$style\">","<$tag style=\"$style;$style\">")
+        }
+    }
+    rss_text(text)
+}
+
 priv fn rss_feed(c: Config, garden: Map<str, Page>, recent: Vec<str>) -> str {
     let base = "https://${rss_text(c.rss)}"
     let xml = """
@@ -85,7 +98,7 @@ priv fn rss_feed(c: Config, garden: Map<str, Page>, recent: Vec<str>) -> str {
         xml.push("""
                     <item>
                         <title>$title</title>
-                        <description>${rss_text(page.body)}</description>
+                        <description>${rss_body(page.body)}</description>
                         <pubDate>$published</pubDate>
                         <guid isPermaLink="false">$title</guid>
                         <link>$base/${rss_text(feed_path(name, false))}</link>

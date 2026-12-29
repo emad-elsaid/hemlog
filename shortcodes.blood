@@ -203,14 +203,16 @@ priv struct Shortcodes {
     expansions: u64 = 0
     playgrounds: u64 = 0
     diagrams: bool = false
-    math: bool = false
+}
+
+priv fn math_script() -> str {
+    let display = r"    displayMath: [['$$', '$$'], ['\\[', '\\]']],"
+    let inline = r"    inlineMath: [['$', '$'], ['\\(', '\\)']]"
+    "\n<script>\nMathJax = {\n  tex: {\n$display\n$inline\n  },\n  svg: {fontCache: 'global'}\n};\n</script>\n<script type=\"text/javascript\" src=\"/js/tex-chtml-full.js\" async></script>"
 }
 
 priv fn Shortcodes.scripts(sc: Shortcodes) -> str {
     let out = ""
-    if sc.math {
-        out.push("<script type=\"text/javascript\" src=\"/js/tex-chtml-full.js\" async></script>")
-    }
     if sc.diagrams {
         out.push("""
             <script type="module">
@@ -306,7 +308,7 @@ priv fn delimiter_end(s: str, start: u64) -> u64 {
     i
 }
 
-priv fn Shortcodes.markdown(mut sc: Shortcodes, source: str, mathjax: bool) -> str {
+priv fn inline_math(source: str, mathjax: bool) -> str {
     if !mathjax || !source.contains(r"$") { return source.clone() }
     let text = ""
     let start: u64 = 0
@@ -327,8 +329,7 @@ priv fn Shortcodes.markdown(mut sc: Shortcodes, source: str, mathjax: bool) -> s
             let formula = source[i..end].clone()
             if formula.contains("\n\n") { continue }
             text.push(source[start..begin])
-            text.push("<hemlog-inline><span>\\(${html.escape_text(formula.trim().replace("\n", " "))}\\)</span></hemlog-inline>")
-            sc.math = true
+            text.push("<hemlog-inline>${html.escape_text(formula.trim().replace("\n", " "))}</hemlog-inline>")
             start = end + delim.len()
         }
         i = end + delim.len()
@@ -352,7 +353,7 @@ priv fn Shortcodes.render(mut sc: Shortcodes, c: Config, source: str, garden: Ma
             let end = line.find(" ") ?? line.len()
             let kind = line[1..end].clone()
             if shortcode_enabled(c, kind) {
-                out.push(sc.markdown(plain, mathjax))
+                out.push(inline_math(plain, mathjax))
                 plain = ""
                 out.push("<hemlog-block>")
                 out.push(sc.block(c, kind, line[end..line.len()].clone().trim(), garden, depth)?)
@@ -392,21 +393,20 @@ priv fn Shortcodes.render(mut sc: Shortcodes, c: Config, source: str, garden: Ma
             }
             continue
         }
-        out.push(sc.markdown(plain, mathjax))
+        out.push(inline_math(plain, mathjax))
         plain = ""
         out.push("<hemlog-block>")
         if live {
             sc.playgrounds += 1
             out.push(livecode(info, body, sc.playgrounds))
         } else if display {
-            sc.math = true
-            out.push("<p>\\[${html.escape_text(body)}\\]</p>\n")
+            out.push("<p>\\[${html.escape_text(body)}\\]</p>\n${math_script()}")
         } else {
             out.push(sc.block(c, kind, body, garden, depth)?)
         }
         out.push("</hemlog-block>\n")
     }
-    out.push(sc.markdown(plain, mathjax))
+    out.push(inline_math(plain, mathjax))
     move out
 }
 
