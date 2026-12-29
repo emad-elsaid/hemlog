@@ -4,14 +4,22 @@ Native Blood port of [XLog](https://github.com/emad-elsaid/xlog) at `f0e4d8d`. T
 
 ## Benchmarks
 
-Hemlog built [emad-elsaid.github.io at `35cf827`](https://github.com/emad-elsaid/emad-elsaid.github.io/tree/35cf827d2af4ea7a24f3bb88df9ebdf6d2acba3e) **20.3× faster** by median build time. All **967 generated files** matched byte for byte in every run. The complete output trees matched too: 1,924 files, with no missing or extra paths.
+Both generators built [emad-elsaid.github.io at `35cf827`](https://github.com/emad-elsaid/emad-elsaid.github.io/tree/35cf827d2af4ea7a24f3bb88df9ebdf6d2acba3e). All **967 generated files** matched byte for byte in every run. The complete output trees matched too: 1,924 files, with no missing or extra paths.
 
-| Static site generator | Median build | Fastest | Slowest |
-|---|---:|---:|---:|
-| XLog (Go 1.27.5, deterministic patch) | 4.476 s | 4.358 s | 4.532 s |
-| [Hemlog `cf565f1`](https://github.com/emad-elsaid/hemlog/tree/cf565f1) (Blood 0.0.26) | **0.221 s** | 0.213 s | 0.223 s |
+| Metric | XLog (Go 1.27.5) | [Hemlog](https://github.com/emad-elsaid/hemlog/tree/cf565f1) (Blood 0.0.26) |
+|---|---:|---:|
+| Median build | 4.476 s | **0.221 s** (20.3× faster) |
+| Fastest build | 4.358 s | 0.213 s (20.5× faster) |
+| Slowest build | 4.532 s | 0.223 s (20.3× faster) |
+| Default binary | 31.16 MiB | **2.61 MiB** (11.9× smaller) |
+| Stripped binary | 23.77 MiB | 2.61 MiB (9.1× smaller) |
+| Stripped binary + required assets | 23.77 MiB | **8.97 MiB** (2.7× smaller) |
+| Production source lines | 7,732 | **4,579** (1.7× fewer) |
 
 Six builds per generator, alternating execution order on an AMD Ryzen 7 2700X running Linux x86-64. Both used the same website workflow flags and tracked thumbnail and link-preview caches. Timings include process startup and file writes but exclude compilation, source copying and output hashing. [Reproduce the benchmark](#reproduce-the-benchmark).
+
+- **Size:** XLog embeds its assets. Hemlog ships `static/` and `emoji.json` separately. Blood strips its binary by default; the stripped Go build uses `-ldflags="-s -w"`.
+- **Lines:** Counts nonblank lines that do not start with `//` after trimming whitespace in tracked `.go` and `.blood` files. Excludes tests, the vendored Markdown parser and `package.blood`. Inline templates count; separate template files do not.
 
 ## Getting started
 
